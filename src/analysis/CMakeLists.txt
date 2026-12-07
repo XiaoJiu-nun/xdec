@@ -33,6 +33,7 @@ xdec_add_library(xdec_analysis
     profile.cpp
     reachability.cpp
     scc.cpp
+    slice_solver.cpp
     emit_redundancy.cpp
     stack_canary.cpp
     stack_escape.cpp

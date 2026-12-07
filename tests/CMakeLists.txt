@@ -50,6 +50,7 @@ add_executable(xdec_tests
   analysis/test_plt_stub.cpp
   analysis/test_predicate.cpp
   analysis/test_profile.cpp
+  analysis/test_slice_solver.cpp
   analysis/test_stack_escape.cpp
   analysis/test_stack_canary.cpp
   analysis/test_stack_frame.cpp

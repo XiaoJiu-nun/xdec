@@ -18,6 +18,7 @@
 #include "xdec/analysis/index_bound.h"
 #include "xdec/analysis/jump_table.h"
 #include "xdec/analysis/path_explorer.h"
+#include "xdec/analysis/slice_solver.h"
 #include "xdec/binary/cache_pointer.h"
 #include "xdec/il/function.h"
 #include "xdec/il/printer.h"
@@ -459,6 +460,27 @@ class ResolveIndirect final : public pass::FunctionPass {
       XDEC_SPAN(span, "resolve", "keyed-base");
       candidates = keyedBaseCandidates(context, image, eval, dominators, blockId, operands[0],
                                        skipsOwnTableRead);
+    }
+    if (candidates.empty()) {
+      // Targeted backward-slice + domain-narrowing concrete solver
+      // (see analysis/slice_solver.h): catches path-constrained arithmetic
+      // or masked dispatches that forward PathExplorer did not reach.
+      XDEC_SPAN(span, "resolve", "slice-solver");
+      const auto solved = analysis::solveIndirectSlice(
+          function, dominators, image, context.entryRegFacts(), blockId, operands[0]);
+      for (uint64_t va : solved.targets) {
+        if (!cfg_detail::isExecutableCode(context, image, va)) {
+          static constexpr binary::CachePointerDecoder kCachePointer;
+          if (const uint64_t decoded = kCachePointer.decode(va);
+              decoded != va && cfg_detail::isExecutableCode(context, image, decoded)) {
+            va = decoded;
+          } else {
+            continue;
+          }
+        }
+        candidates.push_back(va);
+      }
+      std::erase_if(candidates, skipsOwnTableRead);
     }
 
     if (candidates.empty()) {
