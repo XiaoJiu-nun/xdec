@@ -604,6 +604,176 @@ void repairOtherPhisSsa(xdec::il::Function& function, xdec::il::BlockId header,
   }
 }
 
+[[nodiscard]] std::optional<uint64_t> evalUnderBoolCond(
+    xdec::il::Function& function, const xdec::ByteReader* reader,
+    xdec::il::ExprId id, xdec::il::ExprId targetCond, bool condVal,
+    unsigned depth = 0) {
+  if (!id.valid() || depth > 32) {
+    return std::nullopt;
+  }
+  if (id == targetCond) {
+    return condVal ? 1ULL : 0ULL;
+  }
+  const xdec::il::Expr expr = function.expr(id);
+  switch (expr.op) {
+    case xdec::il::ExprOp::Const:
+      return expr.immediate;
+    case xdec::il::ExprOp::Undef:
+    case xdec::il::ExprOp::EntryReg:
+      return std::nullopt;
+    case xdec::il::ExprOp::Value: {
+      const auto v = xdec::il::ValueId{static_cast<uint32_t>(expr.immediate)};
+      if (!function.hasValue(v)) {
+        return std::nullopt;
+      }
+      const xdec::il::OpId defId = function.value(v).definition;
+      if (!defId.valid() || !function.hasOp(defId)) {
+        return std::nullopt;
+      }
+      const xdec::il::Op& def = function.op(defId);
+      if (def.code == xdec::il::OpCode::Load && reader != nullptr) {
+        const auto ops = function.operands(def);
+        if (ops.empty() || !def.type.isScalarInteger() || def.type.bits() > 64 ||
+            def.type.bits() % 8 != 0) {
+          return std::nullopt;
+        }
+        const auto addr = evalUnderBoolCond(function, reader, ops[0], targetCond,
+                                            condVal, depth + 1);
+        const std::size_t bytes = def.type.bits() / 8;
+        if (!addr.has_value()) {
+          return std::nullopt;
+        }
+        std::vector<std::byte> buf(bytes);
+        if (!(*reader)(*addr, buf)) {
+          return std::nullopt;
+        }
+        uint64_t val = 0;
+        for (std::size_t i = 0; i < bytes; ++i) {
+          val |= static_cast<uint64_t>(static_cast<uint8_t>(buf[i])) << (i * 8);
+        }
+        return val;
+      }
+      return std::nullopt;
+    }
+    case xdec::il::ExprOp::Select: {
+      const auto c = evalUnderBoolCond(function, reader, expr.operands[0],
+                                       targetCond, condVal, depth + 1);
+      if (!c.has_value()) {
+        return std::nullopt;
+      }
+      return evalUnderBoolCond(function, reader,
+                               (*c != 0) ? expr.operands[1] : expr.operands[2],
+                               targetCond, condVal, depth + 1);
+    }
+    default:
+      break;
+  }
+  if (expr.operandCount == 0) {
+    return std::nullopt;
+  }
+  xdec::il::Expr rebuilt = expr;
+  for (unsigned i = 0; i < expr.operandCount; ++i) {
+    const auto child = evalUnderBoolCond(function, reader, expr.operands[i],
+                                         targetCond, condVal, depth + 1);
+    if (!child.has_value()) {
+      return std::nullopt;
+    }
+    const xdec::il::Type childType = function.expr(expr.operands[i]).type;
+    if (!childType.isScalarInteger() && !childType.isFloat()) {
+      return std::nullopt;
+    }
+    rebuilt.operands[i] = function.constant(childType, *child);
+  }
+  xdec::il::ConcreteValue out;
+  if (xdec::il::tryEvalConst(function, function.intern(rebuilt), out)) {
+    return out.lo;
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] bool foldTwoWayOllvmBranches(xdec::il::Function& function,
+                                           const xdec::ByteReader* reader) {
+  if (reader == nullptr) {
+    return false;
+  }
+  const xdec::analysis::Dominators dom = xdec::analysis::Dominators::compute(function);
+  bool changed = false;
+  for (const xdec::il::BlockId bid : function.blockHandles()) {
+    if (!dom.reachable(bid)) {
+      continue;
+    }
+    const auto& ops = function.block(bid).ops;
+    if (ops.empty()) {
+      continue;
+    }
+    const xdec::il::OpId termId = ops.back();
+    const xdec::il::Op& term = function.op(termId);
+    if (term.code != xdec::il::OpCode::IndirectBranch) {
+      continue;
+    }
+    const auto tOps = function.operands(term);
+    const auto tTargets = function.targets(term);
+    if (tOps.size() != 1 || tTargets.size() != 2 || tTargets[0] == tTargets[1]) {
+      continue;
+    }
+    // Find a unique Select condition inside `tOps[0]`.
+    xdec::il::ExprId uniqueCond{};
+    bool ambiguous = false;
+    std::vector<xdec::il::ExprId> work{tOps[0]};
+    std::unordered_set<uint32_t> seen;
+    while (!work.empty() && !ambiguous) {
+      const auto eid = work.back();
+      work.pop_back();
+      if (!eid.valid() || !seen.insert(eid.index()).second) {
+        continue;
+      }
+      const xdec::il::Expr& e = function.expr(eid);
+      if (e.op == xdec::il::ExprOp::Select && e.operandCount == 3) {
+        if (!uniqueCond.valid()) {
+          uniqueCond = e.operands[0];
+        } else if (uniqueCond != e.operands[0]) {
+          ambiguous = true;
+          break;
+        }
+      }
+      for (unsigned i = 0; i < e.operandCount; ++i) {
+        work.push_back(e.operands[i]);
+      }
+    }
+    if (ambiguous || !uniqueCond.valid()) {
+      continue;
+    }
+    const auto vaTrue =
+        evalUnderBoolCond(function, reader, tOps[0], uniqueCond, true);
+    const auto vaFalse =
+        evalUnderBoolCond(function, reader, tOps[0], uniqueCond, false);
+    if (!vaTrue.has_value() || !vaFalse.has_value() || *vaTrue == *vaFalse) {
+      continue;
+    }
+    const uint64_t a0 = function.block(tTargets[0]).va;
+    const uint64_t a1 = function.block(tTargets[1]).va;
+    xdec::il::BlockId bTrue{};
+    xdec::il::BlockId bFalse{};
+    if (*vaTrue == a0 && *vaFalse == a1) {
+      bTrue = tTargets[0];
+      bFalse = tTargets[1];
+    } else if (*vaTrue == a1 && *vaFalse == a0) {
+      bTrue = tTargets[1];
+      bFalse = tTargets[0];
+    } else {
+      continue;
+    }
+    const uint64_t termVa = term.va;
+    function.dropTerminator(bid);
+    (void)function.appendCondBranch(bid, termVa, uniqueCond, bTrue, bFalse);
+    changed = true;
+  }
+  if (changed) {
+    function.rebuildEdges();
+  }
+  return changed;
+}
+
 class OllvmStateThreadPass final : public xdec::pass::FunctionPass {
  public:
   OllvmStateThreadPass()
@@ -622,6 +792,9 @@ class OllvmStateThreadPass final : public xdec::pass::FunctionPass {
     xdec::il::Function& function = context.function();
     const xdec::ByteReader* reader = context.image();
     const xdec::MemoryFacts& facts = context.memoryFacts();
+    if (foldTwoWayOllvmBranches(function, reader)) {
+      return true;
+    }
     const xdec::analysis::Dominators initialDom =
         xdec::analysis::Dominators::compute(function);
 
@@ -696,10 +869,10 @@ class OllvmStateThreadPass final : public xdec::pass::FunctionPass {
         continue;
       }
 
-      // Identify the unique state Phi: consumed only by pure dispatcher-tree
-      // blocks and actually driving at least one pure-tree branch.
-      xdec::il::OpId statePhiOpId{};
-      xdec::il::ValueId stateVal{};
+      // Identify the state Phi: consumed only by pure dispatcher-tree blocks.
+      // If multiple non-escaping Phis exist (e.g. dead/local register Phis),
+      // prefer the one referenced by `header`'s terminator.
+      std::vector<xdec::il::OpId> candidates;
       for (const xdec::il::OpId phiId : phis) {
         const xdec::il::ValueId v = function.op(phiId).result;
         if (!v.valid() || userBlocks[v.index()].empty()) {
@@ -714,13 +887,46 @@ class OllvmStateThreadPass final : public xdec::pass::FunctionPass {
           }
         }
         if (!escapes) {
-          if (statePhiOpId.valid()) {
-            // Ambiguous multiple non-escaping state Phis: skip conservatively.
-            statePhiOpId = {};
-            break;
+          candidates.push_back(phiId);
+        }
+      }
+      xdec::il::OpId statePhiOpId{};
+      xdec::il::ValueId stateVal{};
+      if (candidates.size() == 1) {
+        statePhiOpId = candidates.front();
+        stateVal = function.op(statePhiOpId).result;
+      } else if (candidates.size() > 1 && !ops.empty()) {
+        const xdec::il::OpId termId = ops.back();
+        std::unordered_set<uint32_t> termVals;
+        std::vector<xdec::il::ExprId> tWork;
+        for (const auto e : function.operands(function.op(termId))) {
+          tWork.push_back(e);
+        }
+        std::unordered_set<uint32_t> tSeen;
+        while (!tWork.empty()) {
+          const auto eid = tWork.back();
+          tWork.pop_back();
+          if (!eid.valid() || !tSeen.insert(eid.index()).second) {
+            continue;
           }
-          statePhiOpId = phiId;
-          stateVal = v;
+          const auto& e = function.expr(eid);
+          if (e.op == xdec::il::ExprOp::Value) {
+            termVals.insert(static_cast<uint32_t>(e.immediate));
+          }
+          for (unsigned k = 0; k < e.operandCount; ++k) {
+            tWork.push_back(e.operands[k]);
+          }
+        }
+        for (const xdec::il::OpId phiId : candidates) {
+          const xdec::il::ValueId v = function.op(phiId).result;
+          if (termVals.contains(v.index())) {
+            if (statePhiOpId.valid()) {
+              statePhiOpId = {};
+              break;
+            }
+            statePhiOpId = phiId;
+            stateVal = v;
+          }
         }
       }
       if (!statePhiOpId.valid()) {

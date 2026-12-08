@@ -8,6 +8,10 @@
 
 #include "xdec/support/bits.h"
 
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+
 namespace xdec::analysis {
 
 namespace {
@@ -75,6 +79,31 @@ namespace {
   if (totalShift >= 127) {
     return false;
   }
+#ifdef _MSC_VER
+  uint64_t prodHi = 0;
+  const uint64_t prodLo = _umul128(magic, divisor, &prodHi);
+  const unsigned shiftBit = totalShift;
+  uint64_t twoPowLo = 0;
+  uint64_t twoPowHi = 0;
+  if (shiftBit < 64) {
+    twoPowLo = uint64_t{1} << shiftBit;
+  } else {
+    twoPowHi = uint64_t{1} << (shiftBit - 64);
+  }
+  if (prodHi < twoPowHi || (prodHi == twoPowHi && prodLo < twoPowLo)) {
+    return false;
+  }
+  const uint64_t borrow = prodLo < twoPowLo ? 1 : 0;
+  const uint64_t errLo = prodLo - twoPowLo;
+  const uint64_t errHi = prodHi - twoPowHi - borrow;
+  if (errHi != 0) {
+    return false;  // err >= 2^64 > magic, so (maxX/divisor + 1) * err >= magic.
+  }
+  const uint64_t kMaxPlus1 = (maxX / divisor) + 1;
+  uint64_t lhsHi = 0;
+  const uint64_t lhsLo = _umul128(kMaxPlus1, errLo, &lhsHi);
+  return lhsHi == 0 && lhsLo < magic;
+#else
   __extension__ using u128 = unsigned __int128;
   const u128 twoPow = static_cast<u128>(1) << totalShift;
   const u128 prod = static_cast<u128>(magic) * static_cast<u128>(divisor);
@@ -87,6 +116,7 @@ namespace {
     return false;
   }
   return kMaxPlus1 * err < static_cast<u128>(magic);
+#endif
 }
 
 /// Recognises `sub(x, mul(q, D))` or `add(x, mul(q, -D))` where
@@ -434,16 +464,31 @@ namespace {
       out = (a * b) & mask;
       return true;
     case il::ExprOp::MulHiU: {
+#ifdef _MSC_VER
+      uint64_t hi = 0;
+      const uint64_t lo = _umul128(a & mask, b & mask, &hi);
+      out = (w == 64 ? hi : ((lo >> w) | (hi << (64 - w)))) & mask;
+#else
       __extension__ using u128 = unsigned __int128;
       const u128 prod = static_cast<u128>(a & mask) * static_cast<u128>(b & mask);
       out = static_cast<uint64_t>(prod >> w) & mask;
+#endif
       return true;
     }
     case il::ExprOp::MulHiS: {
+#ifdef _MSC_VER
+      int64_t hi = 0;
+      const int64_t lo = _mul128(signExtend(a, w), signExtend(b, w), &hi);
+      const uint64_t res = w == 64 ? static_cast<uint64_t>(hi)
+                                   : ((static_cast<uint64_t>(lo) >> w) |
+                                      (static_cast<uint64_t>(hi) << (64 - w)));
+      out = res & mask;
+#else
       __extension__ using i128 = __int128;
       const i128 sa = static_cast<i128>(signExtend(a, w));
       const i128 sb = static_cast<i128>(signExtend(b, w));
       out = static_cast<uint64_t>((sa * sb) >> w) & mask;
+#endif
       return true;
     }
     case il::ExprOp::DivU: {
@@ -584,11 +629,19 @@ namespace {
         return true;
       }
       if (w == 32) {
+#ifdef _MSC_VER
+        out = _byteswap_ulong(static_cast<uint32_t>(a));
+#else
         out = __builtin_bswap32(static_cast<uint32_t>(a));
+#endif
         return true;
       }
       if (w == 64) {
+#ifdef _MSC_VER
+        out = _byteswap_uint64(a);
+#else
         out = __builtin_bswap64(a);
+#endif
         return true;
       }
       return false;

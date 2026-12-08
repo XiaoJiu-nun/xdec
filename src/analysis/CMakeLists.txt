@@ -21,6 +21,7 @@ xdec_add_library(xdec_analysis
     index_bound.cpp
     import_callee.cpp
     indexed_transform_loop.cpp
+    jni_methods.cpp
     jump_table.cpp
     known_bits.cpp
     live_register_frame.cpp

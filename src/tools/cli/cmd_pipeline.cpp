@@ -29,6 +29,7 @@
 #include "xdec/analysis/emit_redundancy.h"
 #include "xdec/analysis/execution_coverage.h"
 #include "xdec/analysis/expr_reuse.h"
+#include "xdec/analysis/jni_methods.h"
 #include "xdec/analysis/path_explorer.h"
 #include "xdec/analysis/plt_stub.h"
 #include "xdec/analysis/profile.h"
@@ -43,6 +44,7 @@
 #include "xdec/plugin/loader.h"
 #include "xdec/obs/span.h"
 #include "xdec/spec/lift.h"
+#include "xdec/types/parse.h"
 #include "xdec/storage/tracedb.h"
 #include "xdec/support/json.h"
 #include "xdec/types/syscall_table.h"
@@ -342,6 +344,7 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
   bool verboseNotes = false;
   bool objcSyntax = true;
   bool defaultPlugins = true;
+  bool jniAuto = false;
   xdec::emit::EmitLanguage language = xdec::emit::EmitLanguage::C;
   uint64_t maxSpan = 0;
   uint64_t discoveryCap = 0;
@@ -462,6 +465,8 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
       objcSyntax = false;
     } else if (option == "--no-default-plugins") {
       defaultPlugins = false;
+    } else if (option == "--jni-auto") {
+      jniAuto = true;
     } else if (option == "--lang") {
       const std::string_view text = value();
       if (text == "c") {
@@ -667,6 +672,17 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
     });
     if (!already) {
       if (const std::string p = defaultObjcPluginPath(); !p.empty()) {
+        pluginPaths.push_back(p);
+      }
+    }
+  }
+  if (defaultPlugins) {
+    const bool alreadyOllvm =
+        std::any_of(pluginPaths.begin(), pluginPaths.end(), [](const std::string& p) {
+          return p.find("ollvm_deobf") != std::string::npos;
+        });
+    if (!alreadyOllvm) {
+      if (const std::string p = xdec::defaultPluginPath("ollvm_deobf"); !p.empty()) {
         pluginPaths.push_back(p);
       }
     }
@@ -980,6 +996,87 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
       }
       stream << result->cSource;
       note("wrote '{}' ({} bytes)", outPath.string(), result->cSource.size());
+    }
+    if (jniAuto) {
+      const auto jniEntries = xdec::analysis::extractRegisterNatives(
+          function, toCOptions.driver.memory, reader);
+      note("jni-auto: discovered {} registered native method(s)", jniEntries.size());
+      if (!jniEntries.empty()) {
+        xdec::types::TypeDatabase jniDb =
+            toCOptions.driver.types != nullptr ? *toCOptions.driver.types
+                                               : xdec::types::TypeDatabase{};
+        std::unordered_map<uint64_t, std::string> jniNames;
+        for (const auto& entry : jniEntries) {
+          note("  jni-auto: {}{} @ {:#x}", entry.name, entry.signature, entry.fnVa);
+          jniNames[entry.fnVa] = entry.name;
+          const std::string decl = xdec::analysis::jniSignatureToHdecl(entry.name, entry.signature);
+          if (!decl.empty()) {
+            (void)xdec::types::parseHeader(decl, jniDb);
+          }
+        }
+        std::string appended;
+        for (const auto& entry : jniEntries) {
+          xdec::decompile::DecompileToCOptions jniOpts;
+          if (configureForAddress(entry.fnVa, jniOpts, executionCoverage).code() !=
+              xdec::DiagCode::Ok) {
+            continue;
+          }
+          jniOpts.driver.types = &jniDb;
+          jniOpts.emit.types = &jniDb;
+          const auto baseNames = jniOpts.driver.names;
+          jniOpts.driver.names = [&jniNames, baseNames](uint64_t va) -> xdec::pass::SymbolName {
+            if (const auto it = jniNames.find(va); it != jniNames.end()) {
+              return xdec::pass::SymbolName{it->second, true};
+            }
+            return baseNames ? baseNames(va) : xdec::pass::SymbolName{};
+          };
+          const auto baseSym = jniOpts.emit.symbols;
+          jniOpts.emit.symbols = [&jniNames, baseSym](uint64_t va) -> xdec::emit::SymbolRef {
+            if (const auto it = jniNames.find(va); it != jniNames.end()) {
+              xdec::emit::SymbolRef ref;
+              ref.name = it->second;
+              ref.isFunction = true;
+              return ref;
+            }
+            return baseSym ? baseSym(va) : xdec::emit::SymbolRef{};
+          };
+          auto subRes = xdec::decompile::decompileToC(engine, reader, entry.fnVa, registry, jniOpts);
+          if (!subRes) {
+            printError("[jni-auto {:#x} {}] {}", entry.fnVa, entry.name, subRes.error().format());
+            continue;
+          }
+          if (!outDir.empty()) {
+            std::filesystem::create_directories(outDir);
+            std::string cleanName = entry.name;
+            for (char& ch : cleanName) {
+              if (std::isalnum(static_cast<unsigned char>(ch)) == 0 && ch != '_') {
+                ch = '_';
+              }
+            }
+            const std::filesystem::path fpath =
+                outDir / std::format("0x{:x}_{}.c", entry.fnVa, cleanName);
+            std::ofstream subStream(fpath, std::ios::binary | std::ios::trunc);
+            if (subStream) {
+              subStream << subRes->cSource;
+              note("  wrote '{}' ({} bytes)", fpath.string(), subRes->cSource.size());
+            }
+          } else {
+            appended += std::format("\n// === JNI: {}{} @ {:#x} ===\n{}\n",
+                                    entry.name, entry.signature, entry.fnVa, subRes->cSource);
+          }
+        }
+        if (!appended.empty()) {
+          if (outPath.empty()) {
+            print("{}", appended);
+          } else {
+            std::ofstream stream(outPath, std::ios::binary | std::ios::app);
+            if (stream) {
+              stream << appended;
+              note("appended {} JNI method(s) to '{}'", jniEntries.size(), outPath.string());
+            }
+          }
+        }
+      }
     }
     return 0;
   }

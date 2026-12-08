@@ -3,9 +3,12 @@
 #include "xdec/decompile/driver.h"
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <map>
+#include <optional>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -21,6 +24,8 @@
 #include "xdec/passes/resolve_indirect.h"
 #include "xdec/spec/lift.h"
 #include "xdec/support/stop.h"
+#include "xdec/types/binder.h"
+#include "xdec/types/database.h"
 
 #include "inline_leaf.h"
 
@@ -300,6 +305,295 @@ struct Probe {
 /// backstop anyway" reasoning kRoundCeiling exists for.
 constexpr unsigned kSettleCeiling = 32;
 
+[[nodiscard]] std::optional<std::size_t> inferCalleeArgCount(
+    const spec::SpecEngine& engine, const ByteReader& reader, const DriverOptions& options,
+    pass::Registry& registry, uint64_t calleeVa,
+    std::unordered_map<uint64_t, std::optional<std::size_t>>& cache, unsigned depth = 0) {
+  auto lifted = spec::liftFunction(engine, reader, calleeVa, options.memory);
+  if (!lifted || !lifted->function || !lifted->unresolved.empty()) {
+    return std::nullopt;
+  }
+  il::Function& fn = *lifted->function;
+  if (fn.blockCount() == 0 || fn.blockCount() > 64) {
+    return std::nullopt;
+  }
+
+  pass::Manager mgr;
+  configure(mgr, reader, options);
+  if (!mgr.runTo(fn, registry, il::Maturity::Ssa)) {
+    return std::nullopt;
+  }
+
+  if (depth < 2) {
+    for (const il::BlockId bid : fn.blockHandles()) {
+      for (const il::OpId opId : fn.block(bid).ops) {
+        const il::Op& op = fn.op(opId);
+        if (op.code != il::OpCode::Call) {
+          continue;
+        }
+        const auto operands = fn.operands(op);
+        if (operands.size() <= 2) {
+          continue;
+        }
+        uint64_t subCalleeVa = 0;
+        if (!fn.asConstantThroughCasts(operands[0], subCalleeVa) || subCalleeVa == calleeVa) {
+          continue;
+        }
+        if (options.memory.executable && !options.memory.isExecutable(subCalleeVa)) {
+          continue;
+        }
+        auto [it, inserted] = cache.try_emplace(subCalleeVa, std::nullopt);
+        if (inserted) {
+          it->second = inferCalleeArgCount(engine, reader, options, registry, subCalleeVa,
+                                           cache, depth + 1);
+        }
+        if (!it->second.has_value()) {
+          continue;
+        }
+        const std::size_t keep = 1 + *it->second;
+        if (keep < operands.size()) {
+          std::vector<il::ExprId> trimmed(operands.begin(), operands.begin() + keep);
+          fn.setOperands(opId, trimmed);
+        }
+      }
+    }
+  }
+
+  const auto argIndex = [&](il::RegId reg) -> int {
+    if (!fn.registers().contains(reg)) {
+      return -1;
+    }
+    const il::RegId root = fn.registers().rootOf(reg);
+    const std::string_view name = fn.registers().nameOf(root);
+    if (name.size() == 2 && name[0] == 'x' && name[1] >= '0' && name[1] <= '7') {
+      return name[1] - '0';
+    }
+    return -1;
+  };
+
+  std::array<bool, 8> argUsed{};
+  const auto markReadsInExpr = [&](il::ExprId rootExpr) {
+    std::vector<il::ExprId> work{rootExpr};
+    std::unordered_set<uint32_t> seen;
+    while (!work.empty()) {
+      const il::ExprId eid = work.back();
+      work.pop_back();
+      if (!eid.valid() || !fn.hasExpr(eid) || !seen.insert(eid.index()).second) {
+        continue;
+      }
+      const il::Expr& e = fn.expr(eid);
+      if (e.op == il::ExprOp::EntryReg) {
+        const int idx = argIndex(il::RegId{static_cast<uint32_t>(e.immediate)});
+        if (idx >= 0) {
+          argUsed[static_cast<std::size_t>(idx)] = true;
+        }
+      }
+      for (uint32_t i = 0; i < e.operandCount; ++i) {
+        work.push_back(e.operands[i]);
+      }
+    }
+  };
+
+  for (const il::BlockId bid : fn.blockHandles()) {
+    for (const il::OpId opId : fn.block(bid).ops) {
+      const il::Op& op = fn.op(opId);
+      if (op.code == il::OpCode::IndirectBranch || op.code == il::OpCode::Unimplemented) {
+        return std::nullopt;
+      }
+      for (const il::ExprId operand : fn.operands(op)) {
+        markReadsInExpr(operand);
+      }
+      if (op.code == il::OpCode::ReadReg) {
+        const int idx = argIndex(il::RegId{op.payload});
+        if (idx >= 0) {
+          argUsed[static_cast<std::size_t>(idx)] = true;
+        }
+      }
+    }
+  }
+
+  std::size_t count = 0;
+  for (std::size_t i = 0; i < 8; ++i) {
+    if (argUsed[i]) {
+      count = i + 1;
+    }
+  }
+  return count;
+}
+
+[[nodiscard]] bool isDeadCallerScratch(const il::Function& fn, il::ExprId expr,
+                                         std::size_t minScratchArgIdx,
+                                         std::unordered_set<uint32_t>& activePhis) {
+  if (!expr.valid() || !fn.hasExpr(expr)) {
+    return false;
+  }
+  const il::Expr& e = fn.expr(expr);
+  if (e.op == il::ExprOp::Undef) {
+    return true;
+  }
+  if (e.op == il::ExprOp::EntryReg) {
+    const il::RegId reg{static_cast<uint32_t>(e.immediate)};
+    if (!fn.registers().contains(reg)) {
+      return false;
+    }
+    const il::RegId root = fn.registers().rootOf(reg);
+    const std::string_view name = fn.registers().nameOf(root);
+    if (name.size() == 2 && name[0] == 'x' && name[1] >= '0' && name[1] <= '7') {
+      return static_cast<std::size_t>(name[1] - '0') >= minScratchArgIdx;
+    }
+    return false;
+  }
+  if (e.op == il::ExprOp::Value) {
+    const il::ValueId vid{static_cast<uint32_t>(e.immediate)};
+    if (!fn.hasValue(vid)) {
+      return false;
+    }
+    const il::OpId defId = fn.value(vid).definition;
+    if (!fn.hasOp(defId)) {
+      return false;
+    }
+    const il::Op& def = fn.op(defId);
+    if (def.code != il::OpCode::Phi) {
+      return false;
+    }
+    if (!activePhis.insert(vid.index()).second) {
+      return true;
+    }
+    for (const il::ExprId arm : fn.operands(def)) {
+      if (!isDeadCallerScratch(fn, arm, minScratchArgIdx, activePhis)) {
+        activePhis.erase(vid.index());
+        return false;
+      }
+    }
+    activePhis.erase(vid.index());
+    return true;
+  }
+  return false;
+}
+
+void replaceEntryArgsPastProto(il::Function& fn, std::size_t protoParamCount) {
+  std::unordered_map<uint32_t, il::ExprId> memo;
+  const auto rewrite = [&](auto& self, il::ExprId id) -> il::ExprId {
+    if (!id.valid() || !fn.hasExpr(id)) {
+      return id;
+    }
+    if (const auto it = memo.find(id.index()); it != memo.end()) {
+      return it->second;
+    }
+    memo.emplace(id.index(), id);
+    const il::Expr e = fn.expr(id);
+    il::ExprId out = id;
+    if (e.op == il::ExprOp::EntryReg) {
+      const il::RegId reg{static_cast<uint32_t>(e.immediate)};
+      if (fn.registers().contains(reg)) {
+        const il::RegId root = fn.registers().rootOf(reg);
+        const std::string_view name = fn.registers().nameOf(root);
+        if (name.size() == 2 && name[0] == 'x' && name[1] >= '0' && name[1] <= '7') {
+          const auto idx = static_cast<std::size_t>(name[1] - '0');
+          if (idx >= protoParamCount) {
+            out = fn.undefined(e.type);
+          }
+        }
+      }
+    } else if (e.operandCount > 0) {
+      il::Expr rebuilt = e;
+      bool changed = false;
+      for (unsigned i = 0; i < e.operandCount; ++i) {
+        const il::ExprId next = self(self, e.operands[i]);
+        changed |= next != e.operands[i];
+        rebuilt.operands[i] = next;
+      }
+      if (changed) {
+        out = fn.intern(rebuilt);
+      }
+    }
+    memo[id.index()] = out;
+    return out;
+  };
+
+  for (const il::BlockId bid : fn.blockHandles()) {
+    for (const il::OpId opId : fn.block(bid).ops) {
+      const il::Op& op = fn.op(opId);
+      const auto operands = fn.operands(op);
+      if (operands.empty()) {
+        continue;
+      }
+      std::vector<il::ExprId> next(operands.begin(), operands.end());
+      bool changed = false;
+      for (il::ExprId& operand : next) {
+        const il::ExprId updated = rewrite(rewrite, operand);
+        changed |= updated != operand;
+        operand = updated;
+      }
+      if (changed) {
+        fn.setOperands(opId, next);
+      }
+    }
+  }
+}
+
+void trimInternalCallArities(const spec::SpecEngine& engine, const ByteReader& reader,
+                             il::Function& fn, const DriverOptions& options,
+                             pass::Registry& registry) {
+  std::optional<std::size_t> selfProtoParamCount;
+  if (options.types != nullptr && options.names) {
+    const types::TypeBinder binder(*options.types, [&options](uint64_t va) {
+      const auto sym = options.names(va);
+      return types::BoundName{sym.name, sym.isFunction};
+    });
+    if (const types::TypeEntry* self = binder.prototypeAt(fn.entryVa());
+        self != nullptr && !self->variadic) {
+      selfProtoParamCount = self->params.size();
+      replaceEntryArgsPastProto(fn, *selfProtoParamCount);
+    }
+  }
+
+  std::unordered_map<uint64_t, std::optional<std::size_t>> cache;
+  for (const il::BlockId bid : fn.blockHandles()) {
+    for (const il::OpId opId : fn.block(bid).ops) {
+      const il::Op& op = fn.op(opId);
+      if (op.code != il::OpCode::Call) {
+        continue;
+      }
+      auto operands = fn.operands(op);
+      if (operands.size() <= 2) {
+        continue;
+      }
+      uint64_t calleeVa = 0;
+      if (fn.asConstantThroughCasts(operands[0], calleeVa) && calleeVa != fn.entryVa() &&
+          (!options.memory.executable || options.memory.isExecutable(calleeVa))) {
+        auto [it, inserted] = cache.try_emplace(calleeVa, std::nullopt);
+        if (inserted) {
+          it->second = inferCalleeArgCount(engine, reader, options, registry, calleeVa, cache, 0);
+        }
+        if (it->second.has_value()) {
+          const std::size_t keep = 1 + *it->second;
+          if (keep < operands.size()) {
+            std::vector<il::ExprId> trimmed(operands.begin(), operands.begin() + keep);
+            fn.setOperands(opId, trimmed);
+            operands = fn.operands(fn.op(opId));
+          }
+        }
+      }
+
+      if (selfProtoParamCount.has_value() && operands.size() > 1 + *selfProtoParamCount) {
+        std::size_t keep = operands.size();
+        while (keep > 1 + *selfProtoParamCount) {
+          std::unordered_set<uint32_t> activePhis;
+          if (!isDeadCallerScratch(fn, operands[keep - 1], *selfProtoParamCount, activePhis)) {
+            break;
+          }
+          --keep;
+        }
+        if (keep < operands.size()) {
+          std::vector<il::ExprId> trimmed(operands.begin(), operands.begin() + keep);
+          fn.setOperands(opId, trimmed);
+        }
+      }
+    }
+  }
+}
+
 Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteReader& reader,
                                    uint64_t entry, pass::Registry& registry,
                                    const DriverOptions& options) {
@@ -510,6 +804,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
         options.observer == nullptr) {
       finalFn = std::move(cachedSsa.function);
       if (options.target > il::Maturity::Ssa) {
+        trimInternalCallArities(engine, reader, *finalFn, options, registry);
         XDEC_TRY(const std::vector<pass::Pass*> tail,
                  registry.resolve(il::Maturity::Ssa, options.target));
         // Every level==Ssa, produces==Ssa pass already ran when cachedSsa was
@@ -535,6 +830,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
         if (tryInlineLeafHelpers(*finalFn, engine, reader, registry, options, leafCache)) {
           XDEC_TRY_VOID(manager.runTo(*finalFn, registry, il::Maturity::Ssa));
         }
+        trimInternalCallArities(engine, reader, *finalFn, options, registry);
         // Mirror Probe's post-fold leaf inlining so SCCP-resolved leaf helpers
         // are also inlined during the final observed pass.
         if (hasUnresolvedIndirectBranch(*finalFn)) {

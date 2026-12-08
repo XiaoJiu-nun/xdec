@@ -53,7 +53,7 @@ struct VarDomain {
 };
 
 struct SymVarKey {
-  enum class Kind : uint8_t { Value, EntryReg, Undef };
+  enum class Kind : uint8_t { Value, EntryReg, Undef, PhiChoice, BoolCond };
   Kind kind = Kind::Value;
   uint32_t id = 0;  // ValueId.index(), RegId.index(), or ExprId.index()
 
@@ -69,10 +69,15 @@ struct SymVarKeyHash {
 struct PathConstraint {
   il::ExprId cond;
   bool expected = true;
+  bool isEq = false;
+  uint64_t expectedValue = 0;
+  std::optional<std::size_t> guardPhiVar;
+  uint64_t guardPhiArm = 0;
 };
 
 struct SliceState {
   const il::Function& fn;
+  const Dominators& dom;
   const ByteReader& reader;
   const EntryRegFacts* entryRegs = nullptr;
   SliceSolverOptions opts;
@@ -82,9 +87,151 @@ struct SliceState {
   std::vector<VarDomain> domains;
   std::vector<PathConstraint> constraints;
 
+  std::unordered_map<uint32_t, std::vector<il::ExprId>> phiArms;
+  std::unordered_map<uint32_t, il::ExprId> forwardedLoads;
   std::unordered_set<uint32_t> visitedExprs;
   std::unordered_set<uint32_t> visitedValues;
+  unsigned phiDepth = 0;
   bool aborted = false;
+
+  [[nodiscard]] std::pair<il::ExprId, bool> canonicalBoolCond(il::ExprId cond) const noexcept {
+    bool invert = false;
+    for (unsigned hop = 0; hop < 4 && cond.valid() && fn.hasExpr(cond); ++hop) {
+      const il::Expr& e = fn.expr(cond);
+      uint64_t c = 0;
+      if (e.op == il::ExprOp::CmpNe && e.operandCount == 2) {
+        if (asConst(e.operands[1], c) && c == 0) {
+          cond = e.operands[0];
+          continue;
+        }
+        if (asConst(e.operands[0], c) && c == 0) {
+          cond = e.operands[1];
+          continue;
+        }
+      } else if (e.op == il::ExprOp::CmpEq && e.operandCount == 2) {
+        if (asConst(e.operands[1], c) && c == 0) {
+          cond = e.operands[0];
+          invert = !invert;
+          continue;
+        }
+        if (asConst(e.operands[0], c) && c == 0) {
+          cond = e.operands[1];
+          invert = !invert;
+          continue;
+        }
+      } else if ((e.op == il::ExprOp::ZExt || e.op == il::ExprOp::SExt) &&
+                 e.operandCount == 1) {
+        cond = e.operands[0];
+        continue;
+      } else if (e.op == il::ExprOp::Trunc && e.operandCount == 1 && e.type.isInteger()) {
+        const il::Expr& inner = fn.expr(e.operands[0]);
+        if (inner.op == il::ExprOp::ZExt && inner.operandCount == 1 &&
+            fn.expr(inner.operands[0]).type.isInteger() &&
+            fn.expr(inner.operands[0]).type.bits() <= e.type.bits()) {
+          cond = inner.operands[0];
+          continue;
+        }
+        if (inner.op == il::ExprOp::Value) {
+          const il::ValueId vid{static_cast<uint32_t>(inner.immediate)};
+          if (fn.hasValue(vid) && fn.hasOp(fn.value(vid).definition)) {
+            const il::Op& def = fn.op(fn.value(vid).definition);
+            if (def.type.isInteger() && def.type.bits() <= e.type.bits()) {
+              cond = e.operands[0];
+              continue;
+            }
+          }
+        }
+      }
+      break;
+    }
+    return {cond, invert};
+  }
+
+  [[nodiscard]] bool matchStackOffset(il::ExprId addr, int64_t& delta) const noexcept {
+    if (!addr.valid() || !fn.hasExpr(addr)) {
+      return false;
+    }
+    const il::Expr& e = fn.expr(addr);
+    if (e.op == il::ExprOp::EntryReg) {
+      const il::RegId reg{static_cast<uint32_t>(e.immediate)};
+      if (fn.registers().contains(reg) &&
+          fn.registers()[reg].regClass == il::RegClass::StackPointer) {
+        delta = 0;
+        return true;
+      }
+      return false;
+    }
+    if ((e.op == il::ExprOp::Add || e.op == il::ExprOp::Sub) && e.operandCount == 2) {
+      uint64_t c = 0;
+      int64_t inner = 0;
+      if (fn.asConstant(e.operands[1], c) && matchStackOffset(e.operands[0], inner)) {
+        delta = e.op == il::ExprOp::Add ? (inner + static_cast<int64_t>(c))
+                                        : (inner - static_cast<int64_t>(c));
+        return true;
+      }
+      if (e.op == il::ExprOp::Add && fn.asConstant(e.operands[0], c) &&
+          matchStackOffset(e.operands[1], inner)) {
+        delta = inner + static_cast<int64_t>(c);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] std::optional<il::ExprId> findStackStore(il::OpId loadOpId,
+                                                         il::BlockId loadBlock,
+                                                         int64_t delta,
+                                                         unsigned loadBits) const {
+    if (!loadBlock.valid() || !fn.hasBlock(loadBlock)) {
+      return std::nullopt;
+    }
+    il::BlockId cur = loadBlock;
+    bool skipAfterLoad = true;
+    for (unsigned step = 0; step < 16 && cur.valid(); ++step) {
+      const auto& ops = fn.block(cur).ops;
+      for (std::size_t i = ops.size(); i > 0; --i) {
+        const il::OpId opId = ops[i - 1];
+        if (skipAfterLoad) {
+          if (opId == loadOpId) {
+            skipAfterLoad = false;
+          }
+          continue;
+        }
+        const il::Op& op = fn.op(opId);
+        if (op.code == il::OpCode::Call || op.code == il::OpCode::Intrinsic) {
+          return std::nullopt;
+        }
+        if (op.code == il::OpCode::Store) {
+          const auto sops = fn.operands(op);
+          if (sops.size() < 2) {
+            return std::nullopt;
+          }
+          int64_t sDelta = 0;
+          if (matchStackOffset(sops[0], sDelta)) {
+            if (sDelta == delta) {
+              const il::Type valTy = fn.expr(sops[1]).type;
+              if (valTy.isInteger() && valTy.bits() == loadBits) {
+                return sops[1];
+              }
+              return std::nullopt;
+            }
+            continue;
+          }
+          uint64_t globalAddr = 0;
+          if (!fn.asConstantThroughCasts(sops[0], globalAddr)) {
+            return std::nullopt;
+          }
+        }
+      }
+      skipAfterLoad = false;
+      const il::BlockId parent = dom.idom(cur);
+      if (!parent.valid() || parent == cur) {
+        break;
+      }
+      cur = parent;
+    }
+    return std::nullopt;
+  }
 
   [[nodiscard]] bool checkBudget() {
     if (visitedExprs.size() + visitedValues.size() > opts.maxSliceNodes ||
@@ -183,15 +330,76 @@ struct SliceState {
           if (visitedValues.insert(vid.index()).second && checkBudget()) {
             const auto ops = fn.operands(def);
             if (!ops.empty()) {
+              int64_t delta = 0;
+              if (matchStackOffset(ops[0], delta)) {
+                if (const auto stored = findStackStore(info.definition, info.block, delta, width)) {
+                  forwardedLoads.emplace(vid.index(), *stored);
+                  collectExpr(*stored, demandMask);
+                  return;
+                }
+              }
               collectExpr(ops[0], ~uint64_t{0});
             }
           }
           return;
         }
-        // ReadReg, Phi, Call, Intrinsic are symbolic leaves.
+        if (def.code == il::OpCode::Phi && phiDepth < 4) {
+          const auto ops = fn.operands(def);
+          std::vector<il::ExprId> arms;
+          arms.reserve(ops.size());
+          for (const il::ExprId arm : ops) {
+            if (arm == id || !arm.valid() || !fn.hasExpr(arm)) {
+              continue;
+            }
+            if (fn.expr(arm).op == il::ExprOp::Undef) {
+              continue;
+            }
+            if (std::find(arms.begin(), arms.end(), arm) == arms.end()) {
+              arms.push_back(arm);
+            }
+          }
+          if (!arms.empty() && arms.size() <= 8) {
+            if (visitedValues.insert(vid.index()).second && checkBudget()) {
+              const std::size_t idx =
+                  internVar(SymVarKey{SymVarKey::Kind::PhiChoice, vid.index()}, 64);
+              if (!aborted) {
+                domains[idx].uMin = 0;
+                domains[idx].uMax = static_cast<uint64_t>(arms.size() - 1);
+                domains[idx].bits.knownZero = ~lowMask(domains[idx].width);
+                phiArms.emplace(vid.index(), arms);
+                ++phiDepth;
+                for (const il::ExprId arm : arms) {
+                  collectExpr(arm, demandMask);
+                }
+                --phiDepth;
+              }
+            }
+            return;
+          }
+        }
+        // ReadReg, wide/deep Phi, Call, Intrinsic are symbolic leaves.
         const std::size_t idx = internVar(SymVarKey{SymVarKey::Kind::Value, vid.index()}, width);
         if (!aborted) {
           domains[idx].observedMask |= demandMask;
+        }
+        return;
+      }
+      case il::ExprOp::Select: {
+        collectExpr(e.operands[1], demandMask);
+        collectExpr(e.operands[2], demandMask);
+        const auto [condKey, invert] = canonicalBoolCond(e.operands[0]);
+        (void)invert;
+        uint64_t dummy = 0;
+        if (!aborted && !asConst(condKey, dummy) &&
+            !visitedExprs.contains(condKey.index())) {
+          const std::size_t varsBefore = vars.size();
+          const std::size_t idx =
+              internVar(SymVarKey{SymVarKey::Kind::BoolCond, condKey.index()}, 1);
+          if (!aborted && vars.size() > varsBefore) {
+            domains[idx].uMin = 0;
+            domains[idx].uMax = 1;
+            domains[idx].bits.knownZero = ~uint64_t{1};
+          }
         }
         return;
       }
@@ -516,6 +724,22 @@ struct SliceState {
           out.value = zeroExtend(assignment[it->second], out.width);
           return true;
         }
+        const auto fwdIt = forwardedLoads.find(vid.index());
+        if (fwdIt != forwardedLoads.end()) {
+          return evalConcrete(fwdIt->second, assignment, out, depth + 1);
+        }
+        const auto phiIt = phiArms.find(vid.index());
+        if (phiIt != phiArms.end()) {
+          const auto choiceIt = varIndex.find(SymVarKey{SymVarKey::Kind::PhiChoice, vid.index()});
+          if (choiceIt == varIndex.end()) {
+            return false;
+          }
+          const uint64_t armIdx = assignment[choiceIt->second];
+          if (armIdx >= phiIt->second.size()) {
+            return false;
+          }
+          return evalConcrete(phiIt->second[armIdx], assignment, out, depth + 1);
+        }
         if (!fn.hasValue(vid)) {
           return false;
         }
@@ -580,6 +804,20 @@ struct SliceState {
           out.value = ((nzcv >> bitIdx) & 1u) != 0 ? 1 : 0;
         }
         return true;
+      }
+      case il::ExprOp::Select: {
+        const auto [condKey, invert] = canonicalBoolCond(e.operands[0]);
+        const auto condIt =
+            varIndex.find(SymVarKey{SymVarKey::Kind::BoolCond, condKey.index()});
+        EvalVal condVal{};
+        if (condIt != varIndex.end()) {
+          condVal.width = 1;
+          condVal.value = (assignment[condIt->second] & 1u) ^ (invert ? 1u : 0u);
+        } else if (!evalConcrete(e.operands[0], assignment, condVal, depth + 1)) {
+          return false;
+        }
+        return evalConcrete((condVal.value != 0) ? e.operands[1] : e.operands[2], assignment, out,
+                            depth + 1);
       }
       default:
         break;
@@ -750,7 +988,7 @@ SliceSolveResult solveIndirectSlice(const il::Function& function, const Dominato
     return result;
   }
 
-  SliceState state{function, reader, entryRegs, options};
+  SliceState state{function, dominators, reader, entryRegs, options};
   state.collectExpr(targetExpr, ~uint64_t{0});
   if (state.aborted) {
     return result;
@@ -778,14 +1016,84 @@ SliceSolveResult solveIndirectSlice(const il::Function& function, const Dominato
             state.constraints.push_back(PathConstraint{ops[0], takenReaches});
           }
         }
+      } else if (term.code == il::OpCode::IndirectBranch) {
+        const auto ops = function.operands(term);
+        const auto targets = function.targets(term);
+        if (ops.size() == 1 && targets.size() >= 2) {
+          il::BlockId uniqueTarget{};
+          unsigned reachingCount = 0;
+          for (const il::BlockId tgt : targets) {
+            if (tgt == cur || dominators.dominates(tgt, cur)) {
+              uniqueTarget = tgt;
+              ++reachingCount;
+            }
+          }
+          if (reachingCount == 1 && uniqueTarget.valid() &&
+              function.block(uniqueTarget).va != 0) {
+            PathConstraint pc;
+            pc.cond = ops[0];
+            pc.isEq = true;
+            pc.expectedValue = function.block(uniqueTarget).va;
+            state.constraints.push_back(pc);
+          }
+        }
       }
     }
     cur = parent;
   }
 
-  // Apply collected constraints to narrow variable domains.
+  // Apply collected dominating constraints to narrow variable domains.
   for (const PathConstraint& pc : state.constraints) {
-    state.applyConstraint(pc.cond, pc.expected);
+    if (!pc.isEq && !pc.guardPhiVar.has_value()) {
+      state.applyConstraint(pc.cond, pc.expected);
+    }
+  }
+
+  // Collect edge conditions for each PhiChoice arm so infeasible (arm, branch) pairs are pruned.
+  for (std::size_t varIdx = 0; varIdx < state.vars.size(); ++varIdx) {
+    if (state.vars[varIdx].kind != SymVarKey::Kind::PhiChoice) {
+      continue;
+    }
+    const il::ValueId phiVid{state.vars[varIdx].id};
+    const il::BlockId phiBlock = function.value(phiVid).block;
+    if (!phiBlock.valid()) {
+      continue;
+    }
+    const auto& preds = function.block(phiBlock).predecessors;
+    for (std::size_t armIdx = 0; armIdx < preds.size(); ++armIdx) {
+      const il::BlockId pred = preds[armIdx];
+      if (!pred.valid() || !dominators.reachable(pred) || function.block(pred).empty()) {
+        continue;
+      }
+      const il::Op& term = function.op(function.block(pred).terminator());
+      if (term.code == il::OpCode::CondBranch) {
+        const auto tOps = function.operands(term);
+        const auto tTargets = function.targets(term);
+        if (tOps.size() == 1 && tTargets.size() == 2 &&
+            (tTargets[0] == phiBlock) != (tTargets[1] == phiBlock)) {
+          PathConstraint pc;
+          pc.cond = tOps[0];
+          pc.expected = (tTargets[0] == phiBlock);
+          pc.guardPhiVar = varIdx;
+          pc.guardPhiArm = armIdx;
+          state.constraints.push_back(pc);
+        }
+      } else if (term.code == il::OpCode::IndirectBranch) {
+        const auto tOps = function.operands(term);
+        const auto tTargets = function.targets(term);
+        if (tOps.size() == 1 && tTargets.size() >= 2 &&
+            function.block(phiBlock).va != 0 &&
+            std::find(tTargets.begin(), tTargets.end(), phiBlock) != tTargets.end()) {
+          PathConstraint pc;
+          pc.cond = tOps[0];
+          pc.isEq = true;
+          pc.expectedValue = function.block(phiBlock).va;
+          pc.guardPhiVar = varIdx;
+          pc.guardPhiArm = armIdx;
+          state.constraints.push_back(pc);
+        }
+      }
+    }
   }
 
   // Enumerate each variable's candidate values.
@@ -810,9 +1118,16 @@ SliceSolveResult solveIndirectSlice(const il::Function& function, const Dominato
   const auto evaluateAssignment = [&]() {
     ++result.evaluations;
     for (const PathConstraint& pc : state.constraints) {
+      if (pc.guardPhiVar.has_value() && assignment[*pc.guardPhiVar] != pc.guardPhiArm) {
+        continue;
+      }
       SliceState::EvalVal condVal{};
       if (state.evalConcrete(pc.cond, assignment, condVal)) {
-        if ((condVal.value != 0) != pc.expected) {
+        if (pc.isEq) {
+          if (condVal.value != pc.expectedValue) {
+            return;
+          }
+        } else if ((condVal.value != 0) != pc.expected) {
           return;
         }
       }

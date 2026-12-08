@@ -1148,6 +1148,41 @@ class AstLowerer {
           return HlExpr::makeStringLit(literal->text);
         }
       }
+      if (width == 8) {
+        // One-hop immutable pointer load: `*(const char* const*)0x...` -> `"..."`.
+        const il::Expr& opExpr = ctx_.function.expr(operand);
+        if (opExpr.op == il::ExprOp::Value) {
+          const il::ValueId vid{static_cast<uint32_t>(opExpr.immediate)};
+          if (ctx_.function.hasValue(vid) &&
+              ctx_.function.hasOp(ctx_.function.value(vid).definition)) {
+            const il::Op& def = ctx_.function.op(ctx_.function.value(vid).definition);
+            if (def.code == il::OpCode::Load) {
+              const auto lops = ctx_.function.operands(def);
+              uint64_t ptrVa = 0;
+              if (!lops.empty() && ctx_.function.asConstantThroughCasts(lops[0], ptrVa)) {
+                uint64_t strVa = 0;
+                const LoaderValue rel = ctx_.options.memory.loaderValueAt(ptrVa);
+                if (rel.hasAddress) {
+                  strVa = rel.address;
+                } else if (ctx_.options.imageReader && ctx_.options.memory.isImmutable(ptrVa, 8)) {
+                  std::array<std::byte, 8> buf{};
+                  if (ctx_.options.imageReader(ptrVa, buf)) {
+                    for (std::size_t b = 0; b < 8; ++b) {
+                      strVa |= static_cast<uint64_t>(buf[b]) << (b * 8);
+                    }
+                  }
+                }
+                if (strVa != 0) {
+                  if (const std::optional<analysis::ImageLiteral> literal =
+                          ctx_.literals.at(strVa)) {
+                    return HlExpr::makeStringLit(literal->text);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
       if (const auto rendered =
               AddressRenderer(ctx_).render(operand, AddressRole::PointerValue, width)) {
         return HlExpr::makeRaw(rendered->text);
@@ -1206,6 +1241,129 @@ class AstLowerer {
     }
     const bool trimmed = argCount + 1 < operands.size();
     const types::TypeEntry* callee = ctx_.calleeType(operands[0]);
+
+    // Recognize JNI double-dereference vtable calls:
+    //   call(load(load(obj) + offset), obj, ...)
+    // Works both when `obj` is typed (e.g. `JNI_OnLoad(JavaVM *vm, ...)` even
+    // after stack spill) and in stripped Android `.so` binaries.
+    struct JniVtableMatch {
+      std::string methodName;
+      const types::TypeEntry* fnType = nullptr;
+      il::ExprId objExpr;
+      bool confirmed = false;
+    };
+    const std::optional<JniVtableMatch> jniMatch = [&]() -> std::optional<JniVtableMatch> {
+      if (ctx_.options.types == nullptr || operands.size() < 2) {
+        return std::nullopt;
+      }
+      const auto peel = [&](il::ExprId id) {
+        for (unsigned d = 0; d < 6; ++d) {
+          const il::Expr& e = ctx_.function.expr(id);
+          if (e.op == il::ExprOp::ZExt || e.op == il::ExprOp::SExt ||
+              e.op == il::ExprOp::Trunc || e.op == il::ExprOp::Bitcast) {
+            id = e.operand(0);
+            continue;
+          }
+          break;
+        }
+        return id;
+      };
+      const il::Expr& outer = ctx_.function.expr(peel(operands[0]));
+      if (outer.op != il::ExprOp::Value) {
+        return std::nullopt;
+      }
+      const il::ValueId outerVid{static_cast<uint32_t>(outer.immediate)};
+      if (!ctx_.function.hasValue(outerVid) ||
+          !ctx_.function.hasOp(ctx_.function.value(outerVid).definition)) {
+        return std::nullopt;
+      }
+      const il::Op& outerDef = ctx_.function.op(ctx_.function.value(outerVid).definition);
+      if (outerDef.code != il::OpCode::Load) {
+        return std::nullopt;
+      }
+      const il::ExprId addrId = peel(ctx_.function.operands(outerDef)[0]);
+      const il::Expr& addr = ctx_.function.expr(addrId);
+      il::ExprId vptrExpr = addrId;
+      uint64_t slotOffset = 0;
+      if (addr.op == il::ExprOp::Add) {
+        if (ctx_.function.asConstant(addr.operand(1), slotOffset)) {
+          vptrExpr = peel(addr.operand(0));
+        } else if (ctx_.function.asConstant(addr.operand(0), slotOffset)) {
+          vptrExpr = peel(addr.operand(1));
+        } else {
+          return std::nullopt;
+        }
+      }
+      const il::Expr& vptr = ctx_.function.expr(vptrExpr);
+      if (vptr.op != il::ExprOp::Value) {
+        return std::nullopt;
+      }
+      const il::ValueId vptrVid{static_cast<uint32_t>(vptr.immediate)};
+      if (!ctx_.function.hasValue(vptrVid) ||
+          !ctx_.function.hasOp(ctx_.function.value(vptrVid).definition)) {
+        return std::nullopt;
+      }
+      const il::Op& vptrDef = ctx_.function.op(ctx_.function.value(vptrVid).definition);
+      if (vptrDef.code != il::OpCode::Load) {
+        return std::nullopt;
+      }
+      const il::ExprId objExpr = peel(ctx_.function.operands(vptrDef)[0]);
+      if (peel(operands[1]) != objExpr) {
+        return std::nullopt;
+      }
+
+      const types::TypeDatabase& db = *ctx_.options.types;
+      const types::TypeId invokeId = db.lookup("JNIInvokeInterface", types::NameSpace::Tag);
+      const types::TypeId nativeId = db.lookup("JNINativeInterface", types::NameSpace::Tag);
+
+      const std::string_view fnName = ctx_.function.name();
+      bool isInvoke = false;
+      bool confirmed = false;
+      if (fnName == "JNI_OnLoad" || fnName == "JNI_OnUnload") {
+        isInvoke = true;
+        confirmed = (slotOffset >= 0x18 && slotOffset <= 0x38);
+      } else if (slotOffset == 0x30 && operands.size() >= 4) {
+        uint64_t ver = 0;
+        if (ctx_.function.asConstantThroughCasts(operands[3], ver) &&
+            ver >= 0x10001 && ver <= 0x10008) {
+          isInvoke = true;
+          confirmed = true;
+        }
+      }
+      if (!isInvoke && fnName.starts_with("Java_")) {
+        confirmed = true;
+      }
+      if (!isInvoke && !confirmed && isJniEnvExpr(objExpr)) {
+        confirmed = true;
+      }
+
+      const types::TypeId ifaceId = isInvoke ? invokeId : nativeId;
+      if (!ifaceId.valid() || (!isInvoke && (slotOffset < 0x20 || slotOffset > 0x740 ||
+                                             (slotOffset % 8) != 0))) {
+        return std::nullopt;
+      }
+      const types::TypeDatabase::FieldPath field = db.fieldAt(ifaceId, slotOffset, 64);
+      if (!field.found() || field.remainder != 0) {
+        return std::nullopt;
+      }
+      const types::TypeEntry* ptrEntry = db.get(db.resolveTypedef(field.type));
+      if (ptrEntry == nullptr || ptrEntry->kind != types::TypeKind::Pointer) {
+        return std::nullopt;
+      }
+      const types::TypeEntry* fnEntry = db.get(db.resolveTypedef(ptrEntry->element));
+      if (fnEntry == nullptr || fnEntry->kind != types::TypeKind::Function) {
+        return std::nullopt;
+      }
+      return JniVtableMatch{field.names.back(), fnEntry, objExpr, /*confirmed=*/true};
+    }();
+
+    if (jniMatch.has_value() && jniMatch->confirmed && jniMatch->fnType != nullptr) {
+      callee = jniMatch->fnType;
+      if (!callee->variadic && argCount > callee->params.size()) {
+        argCount = callee->params.size();
+      }
+    }
+
     std::vector<HlExprPtr> args;
     args.reserve(argCount);
     for (std::size_t index = 1; index <= argCount; ++index) {
@@ -1264,9 +1422,31 @@ class AstLowerer {
       }
     }
 
+    if (jniMatch.has_value() && jniMatch->confirmed) {
+      if (isInvokeMethodName(jniMatch->methodName) && operands.size() >= 3) {
+        recordJniEnvOutArg(operands[2]);
+      }
+      std::string jniNote;
+      if (jniMatch->methodName == "RegisterNatives" && operands.size() >= 5) {
+        jniNote = describeRegisterNatives(operands[3], operands[4]);
+      }
+      const std::string objText = exprText(jniMatch->objExpr, out);
+      auto callExpr = HlExpr::makeCall(
+          HlExpr::makeVar(std::format("(*{})->{}", objText, jniMatch->methodName)),
+          std::move(args));
+      callExpr->isDirectCall = true;
+      callExpr->callSuffix = suffix;
+      callExpr->callNote = std::move(jniNote);
+      emitCallStmt(std::move(callExpr));
+      return;
+    }
+
     const std::string prototype = calleeCast(callee, argCount, temp != nullptr);
     HlExprPtr target = exprIntHl(operands[0], out);
     std::string note = imported.has_value() ? std::format(" /* import: {} */", *imported) : "";
+    if (note.empty() && jniMatch.has_value()) {
+      note = std::format(" /* JNI: {} */", jniMatch->methodName);
+    }
     if (note.empty()) {
       if (const auto found = ctx_.vtableCalls.find(opId.index()); found != ctx_.vtableCalls.end()) {
         note = std::format(" /* vtable slot {:#x} */", found->second.slotOffset);
@@ -1623,11 +1803,153 @@ class AstLowerer {
     lowerEdge(from, to, out);
   }
 
+  [[nodiscard]] static bool isInvokeMethodName(std::string_view name) noexcept {
+    return name == "GetEnv" || name == "AttachCurrentThread" ||
+           name == "AttachCurrentThreadAsDaemon";
+  }
+
+  void recordJniEnvOutArg(il::ExprId outPtrExpr) {
+    const analysis::AddressInfo info = ctx_.frame.classify(outPtrExpr);
+    if (info.kind == analysis::AddressKind::StackSlot) {
+      jniEnvDeltas_.insert(info.delta);
+      // Propagate through subsequent Load/Store copies on stack slots.
+      for (const il::BlockId bid : ctx_.function.blockHandles()) {
+        for (const il::OpId opId : ctx_.function.block(bid).ops) {
+          const il::Op& op = ctx_.function.op(opId);
+          if (op.code == il::OpCode::Load && op.result.valid()) {
+            const auto ops = ctx_.function.operands(op);
+            if (!ops.empty()) {
+              const auto linfo = ctx_.frame.classify(ops[0]);
+              if (linfo.kind == analysis::AddressKind::StackSlot &&
+                  jniEnvDeltas_.contains(linfo.delta)) {
+                jniEnvValues_.insert(op.result.index());
+              }
+            }
+          } else if (op.code == il::OpCode::Store) {
+            const auto ops = ctx_.function.operands(op);
+            if (ops.size() >= 2) {
+              const il::Expr& val = ctx_.function.expr(ops[1]);
+              if (val.op == il::ExprOp::Value &&
+                  jniEnvValues_.contains(static_cast<uint32_t>(val.immediate))) {
+                const auto sinfo = ctx_.frame.classify(ops[0]);
+                if (sinfo.kind == analysis::AddressKind::StackSlot) {
+                  jniEnvDeltas_.insert(sinfo.delta);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  [[nodiscard]] bool isJniEnvExpr(il::ExprId exprId) const {
+    const il::Expr& e = ctx_.function.expr(exprId);
+    if (e.op != il::ExprOp::Value) {
+      return false;
+    }
+    const uint32_t vid = static_cast<uint32_t>(e.immediate);
+    if (jniEnvValues_.contains(vid)) {
+      return true;
+    }
+    const il::ValueId handle{vid};
+    if (!ctx_.function.hasValue(handle) ||
+        !ctx_.function.hasOp(ctx_.function.value(handle).definition)) {
+      return false;
+    }
+    const il::Op& def = ctx_.function.op(ctx_.function.value(handle).definition);
+    if (def.code != il::OpCode::Load) {
+      return false;
+    }
+    const auto ops = ctx_.function.operands(def);
+    if (ops.empty()) {
+      return false;
+    }
+    const auto info = ctx_.frame.classify(ops[0]);
+    return info.kind == analysis::AddressKind::StackSlot && jniEnvDeltas_.contains(info.delta);
+  }
+
+  [[nodiscard]] std::string describeRegisterNatives(il::ExprId methodsExpr,
+                                                    il::ExprId countExpr) const {
+    if (!ctx_.options.imageReader) {
+      return {};
+    }
+    uint64_t methodsVa = 0;
+    uint64_t count = 0;
+    if (!ctx_.function.asConstantThroughCasts(methodsExpr, methodsVa) ||
+        !ctx_.function.asConstantThroughCasts(countExpr, count) ||
+        count == 0 || count > 32) {
+      return {};
+    }
+    const auto readU64 = [&](uint64_t va, uint64_t& out) {
+      const LoaderValue rel = ctx_.options.memory.loaderValueAt(va);
+      if (rel.hasAddress) {
+        out = rel.address;
+        return true;
+      }
+      std::array<std::byte, 8> buf{};
+      if (!ctx_.options.imageReader(va, buf)) {
+        return false;
+      }
+      out = 0;
+      for (std::size_t i = 0; i < 8; ++i) {
+        out |= static_cast<uint64_t>(buf[i]) << (i * 8);
+      }
+      return true;
+    };
+    const auto readCString = [&](uint64_t va) -> std::string {
+      if (va == 0) {
+        return {};
+      }
+      std::array<std::byte, 96> buf{};
+      if (!ctx_.options.imageReader(va, buf)) {
+        return {};
+      }
+      std::string s;
+      for (std::byte b : buf) {
+        const char ch = static_cast<char>(b);
+        if (ch == '\0') {
+          return s;
+        }
+        if (ch < 0x20 || ch > 0x7e) {
+          return {};
+        }
+        s.push_back(ch);
+      }
+      return s;
+    };
+
+    std::string summary;
+    for (uint64_t i = 0; i < count; ++i) {
+      const uint64_t entryVa = methodsVa + i * 24;
+      uint64_t namePtr = 0;
+      uint64_t sigPtr = 0;
+      uint64_t fnPtr = 0;
+      if (!readU64(entryVa, namePtr) || !readU64(entryVa + 8, sigPtr) ||
+          !readU64(entryVa + 16, fnPtr)) {
+        break;
+      }
+      const std::string name = readCString(namePtr);
+      const std::string sig = readCString(sigPtr);
+      if (name.empty() && fnPtr == 0) {
+        break;
+      }
+      if (!summary.empty()) {
+        summary += ", ";
+      }
+      summary += std::format("{}{}@{:#x}", name.empty() ? "?" : name,
+                             sig.empty() ? "" : sig, fnPtr);
+    }
+    return summary.empty() ? std::string{} : std::format(" /* RegisterNatives: {} */", summary);
+  }
+
   CContext& ctx_;
   ExprPrinter& expressions_;
   il::BlockId last_{};
   il::BlockId pending_{};
   std::optional<ActiveFrame> activeFrame_;
+  std::unordered_set<int64_t> jniEnvDeltas_;
+  std::unordered_set<uint32_t> jniEnvValues_;
 };
 
 }  // namespace

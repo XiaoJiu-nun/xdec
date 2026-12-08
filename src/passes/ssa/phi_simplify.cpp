@@ -23,8 +23,25 @@ bool simplifyPhis(il::Function& function) {
     bool removed = false;
   };
 
+  std::vector<uint8_t> reachable(function.blockCount(), 0);
+  if (const il::BlockId entry = function.entryBlock(); entry.valid()) {
+    std::vector<il::BlockId> bfs{entry};
+    reachable[entry.index()] = 1;
+    for (std::size_t head = 0; head < bfs.size(); ++head) {
+      for (const il::BlockId succ : function.block(bfs[head]).successors) {
+        if (succ.valid() && succ.index() < reachable.size() && !reachable[succ.index()]) {
+          reachable[succ.index()] = 1;
+          bfs.push_back(succ);
+        }
+      }
+    }
+  }
+
   std::vector<PhiNode> phis;
   for (const il::BlockId blockId : function.blockHandles()) {
+    if (blockId.index() >= reachable.size() || !reachable[blockId.index()]) {
+      continue;
+    }
     for (const il::OpId opId : function.block(blockId).ops) {
       const il::Op& op = function.op(opId);
       if (op.code != il::OpCode::Phi) {
@@ -100,6 +117,7 @@ bool simplifyPhis(il::Function& function) {
     if (const auto found = localMemo.find(id); found != localMemo.end()) {
       return found->second;
     }
+    localMemo.emplace(id, id);
     const il::Expr expr = function.expr(id);
     il::ExprId result = id;
     if (expr.op == il::ExprOp::Value) {
@@ -119,7 +137,7 @@ bool simplifyPhis(il::Function& function) {
         result = function.intern(rebuilt);
       }
     }
-    localMemo.emplace(id, result);
+    localMemo[id] = result;
     return result;
   };
 

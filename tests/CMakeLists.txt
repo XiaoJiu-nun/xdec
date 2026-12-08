@@ -41,6 +41,7 @@ add_executable(xdec_tests
   analysis/test_import_callee.cpp
   analysis/test_index_bound.cpp
   analysis/test_indexed_transform_loop.cpp
+  analysis/test_jni_methods.cpp
   analysis/test_jump_table.cpp
   analysis/test_known_bits.cpp
   analysis/test_live_register_frame.cpp

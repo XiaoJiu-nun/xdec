@@ -134,6 +134,22 @@ class ResolveIndirect final : public pass::FunctionPass {
               const analysis::ValueSet targetVs = eval.eval(ops[0]);
               if (!targetVs.isTop() && targetVs.values().size() > existing.size()) {
                 fresh = valueSetCandidates(context, *image, eval, ops[0]);
+                if (fresh.size() > 1) {
+                  const auto solved = analysis::solveIndirectSlice(
+                      function, dominators, *image, context.entryRegFacts(), blockId, ops[0]);
+                  if (!solved.targets.empty()) {
+                    std::vector<uint64_t> refined;
+                    for (const uint64_t va : fresh) {
+                      if (std::find(solved.targets.begin(), solved.targets.end(), va) !=
+                          solved.targets.end()) {
+                        refined.push_back(va);
+                      }
+                    }
+                    if (!refined.empty()) {
+                      fresh = std::move(refined);
+                    }
+                  }
+                }
               } else if (targetVs.isTop()) {
                 fresh = pathEvalCandidates(pathExplorer, terminator.va);
               }
@@ -407,6 +423,22 @@ class ResolveIndirect final : public pass::FunctionPass {
       XDEC_SPAN(span, "resolve", "value-set");
       candidates = valueSetCandidates(context, image, eval, operands[0]);
       std::erase_if(candidates, skipsOwnTableRead);
+      if (candidates.size() > 1) {
+        const auto solved = analysis::solveIndirectSlice(
+            function, dominators, image, context.entryRegFacts(), blockId, operands[0]);
+        if (!solved.targets.empty()) {
+          std::vector<uint64_t> refined;
+          for (const uint64_t va : candidates) {
+            if (std::find(solved.targets.begin(), solved.targets.end(), va) !=
+                solved.targets.end()) {
+              refined.push_back(va);
+            }
+          }
+          if (!refined.empty()) {
+            candidates = std::move(refined);
+          }
+        }
+      }
     }
     // Shared trampoline `br x8` where `x8 = phi(table_or_const_arm0, arm1, ...)`:
     // resolve each non-undef, non-self arm independently and take the union iff

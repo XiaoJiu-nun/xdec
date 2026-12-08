@@ -163,3 +163,76 @@ TEST_CASE("SliceSolver detects unsatisfiable path constraints", "[analysis][slic
   CHECK(res.unsat);
   CHECK(res.targets.empty());
 }
+
+TEST_CASE("SliceSolver resolves finite-arm Phi plus Select offset", "[analysis][slice-solver]") {
+  il::RegisterFile rf;
+  const il::RegId x0 = rf.add("x0", 64, il::RegClass::General);
+
+  il::Function fn(Arch::AArch64, rf, 0x1000);
+  const il::BlockId b0 = fn.createBlock(0x1000);
+  const il::BlockId left = fn.createBlock(0x1010);
+  const il::BlockId right = fn.createBlock(0x1020);
+  const il::BlockId dispatch = fn.createBlock(0x1030);
+  fn.setEntryBlock(b0);
+
+  const il::ValueId v0 = fn.appendReadReg(b0, 0x1000, x0);
+  const il::ExprId cond0 =
+      fn.binary(il::ExprOp::CmpEq, fn.valueRef(v0), fn.constant(il::Type::integer(64), 0));
+  fn.appendCondBranch(b0, 0x1004, cond0, left, right);
+  fn.appendBranch(left, 0x1010, dispatch);
+  fn.appendBranch(right, 0x1020, dispatch);
+
+  const il::ValueId phi = fn.prependPhi(dispatch, 0x1030, il::Type::integer(64));
+  const std::array<il::ExprId, 2> phiIncoming{
+      fn.constant(il::Type::integer(64), 0x2000),
+      fn.constant(il::Type::integer(64), 0x3000),
+  };
+  fn.setOperands(fn.value(phi).definition, phiIncoming);
+
+  const il::ValueId v1 = fn.appendReadReg(dispatch, 0x1034, x0);
+  const il::ExprId selCond =
+      fn.binary(il::ExprOp::CmpNe, fn.valueRef(v1), fn.constant(il::Type::integer(64), 0));
+  const il::ExprId sel = fn.select(selCond, fn.constant(il::Type::integer(64), 0x10),
+                                   fn.constant(il::Type::integer(64), 0x20));
+  const il::ExprId target = fn.binary(il::ExprOp::Add, fn.valueRef(phi), sel);
+  fn.appendIndirectBranch(dispatch, 0x1038, target);
+  fn.rebuildEdges();
+
+  const analysis::Dominators dom = analysis::Dominators::compute(fn);
+  const auto res = analysis::solveIndirectSlice(fn, dom, emptyReader(), nullptr, dispatch, target);
+  CHECK_FALSE(res.unsat);
+  REQUIRE(res.targets == std::vector<uint64_t>{0x2010, 0x2020, 0x3010, 0x3020});
+}
+
+TEST_CASE("SliceSolver forwards dominating stack-slot Store to Load", "[analysis][slice-solver]") {
+  il::RegisterFile rf;
+  const il::RegId x0 = rf.add("x0", 64, il::RegClass::General);
+  const il::RegId sp = rf.add("sp", 64, il::RegClass::StackPointer);
+
+  il::Function fn(Arch::AArch64, rf, 0x1000);
+  const il::BlockId entry = fn.createBlock(0x1000);
+  const il::BlockId dispatch = fn.createBlock(0x1010);
+  const il::BlockId fail = fn.createBlock(0x1020);
+  fn.setEntryBlock(entry);
+
+  const il::ValueId v0 = fn.appendReadReg(entry, 0x1000, x0);
+  const il::ExprId slot = fn.binary(il::ExprOp::Sub, fn.entryReg(sp), fn.constant(il::Type::integer(64), 16));
+  const il::ExprId val = fn.binary(il::ExprOp::And, fn.valueRef(v0), fn.constant(il::Type::integer(64), 3));
+  fn.appendStore(entry, 0x1004, il::Type::integer(64), slot, val);
+  fn.appendCondBranch(entry, 0x1008,
+                      fn.binary(il::ExprOp::CmpLtU, fn.valueRef(v0), fn.constant(il::Type::integer(64), 2)),
+                      dispatch, fail);
+  fn.appendReturn(fail, 0x1020);
+
+  const il::ValueId loaded = fn.appendLoad(dispatch, 0x1010, il::Type::integer(64), slot);
+  const il::ExprId target = fn.binary(
+      il::ExprOp::Add, fn.constant(il::Type::integer(64), 0x4000),
+      fn.binary(il::ExprOp::Shl, fn.valueRef(loaded), fn.constant(il::Type::integer(64), 4)));
+  fn.appendIndirectBranch(dispatch, 0x1014, target);
+  fn.rebuildEdges();
+
+  const analysis::Dominators dom = analysis::Dominators::compute(fn);
+  const auto res = analysis::solveIndirectSlice(fn, dom, emptyReader(), nullptr, dispatch, target);
+  CHECK_FALSE(res.unsat);
+  REQUIRE(res.targets == std::vector<uint64_t>{0x4000, 0x4010});
+}
