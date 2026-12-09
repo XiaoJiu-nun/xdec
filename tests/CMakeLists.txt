@@ -36,6 +36,7 @@ add_executable(xdec_tests
   analysis/test_execution_coverage.cpp
   analysis/test_expr_reuse.cpp
   analysis/test_guard_cascade.cpp
+  analysis/test_il_pattern.cpp
   analysis/test_image_eval.cpp
   analysis/test_image_literals.cpp
   analysis/test_import_callee.cpp

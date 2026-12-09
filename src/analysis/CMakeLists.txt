@@ -16,6 +16,7 @@ xdec_add_library(xdec_analysis
     execution_coverage.cpp
     expr_reuse.cpp
     guard_cascade.cpp
+    il_pattern.cpp
     image_eval.cpp
     image_literals.cpp
     index_bound.cpp
