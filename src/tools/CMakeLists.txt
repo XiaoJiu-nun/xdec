@@ -22,6 +22,7 @@ xdec_add_executable(xdec
     xdec_pass
     xdec_passes
       xdec_decompile
+      xdec_devirt
       xdec_analysis
       xdec_emit
       xdec_plugin

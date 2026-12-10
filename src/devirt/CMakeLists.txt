@@ -4,6 +4,7 @@ xdec_add_library(xdec_devirt
     oracle.cpp
     specializer.cpp
     verifier.cpp
+    vm_lifter.cpp
   DEPS
     xdec_analysis
     xdec_exec

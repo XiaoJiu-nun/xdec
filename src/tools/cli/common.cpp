@@ -82,7 +82,7 @@ int usage() {
   printLine("               --types <header|preset> (repeatable)");
   printLine("               --syscall-table <file|name|none> (default aarch64-linux)");
   printLine("               --plugin <path> (repeatable)");
-  printLine("  vm-scan <binary> <addr|-s sym|--table addr --count n> [...] classify VM handlers");
+  printLine("  vm-scan <binary> [<addr|-s sym>] [--table addr --count n] [--auto|--auto-scan] [--bridge] [--specialize] [--devirt bc_va] classify/devirt VM");
   printLine("  exec <binary> <workload>         execute blocks against scripted states");
   printLine("  memdump <binary> <out>           dump the relocated memory view for emulators");
   printLine("  decode                           decode hex words from stdin (fuzzer iface)");
