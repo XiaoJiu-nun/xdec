@@ -29,6 +29,12 @@ namespace xdec::passes {
 /// Demand-driven whole-function SSA dead code elimination.
 [[nodiscard]] bool ssaDce(il::Function& function);
 
+/// Pushan §6.1 S3: eliminates non-escaped private local stack slots (`sp + off`,
+/// `off < 0`) whose loads only ever feed stores back into dead/self-referencing
+/// local stack slots (never escaping to branches, calls, returns, or external
+/// memory).
+[[nodiscard]] bool eliminateDeadStackSlotCycles(il::Function& function);
+
 /// Removes dead writes to untracked registers that cannot be observed by
 /// subsequent reads, calls, or function returns.
 [[nodiscard]] bool deadUntrackedRegWrites(il::Function& function,

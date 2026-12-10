@@ -240,5 +240,309 @@ bool deadUntrackedRegWrites(il::Function& function,
   return true;
 }
 
+namespace {
+
+/// Matches `EntryReg(sp) + const_offset` or `EntryReg(sp) - const_offset` or
+/// bare `EntryReg(sp)` and returns the signed offset.
+std::optional<int64_t> matchLocalStackOffset(const il::Function& fn,
+                                             il::ExprId exprId,
+                                             il::RegId spReg) noexcept {
+  if (!exprId.valid()) return std::nullopt;
+  const il::Expr& e = fn.expr(exprId);
+  if (e.op == il::ExprOp::EntryReg &&
+      static_cast<uint32_t>(e.immediate) == spReg.index()) {
+    return int64_t{0};
+  }
+  if ((e.op == il::ExprOp::Add || e.op == il::ExprOp::Sub) &&
+      e.operandCount == 2) {
+    uint64_t imm = 0;
+    if (fn.asConstant(e.operands[1], imm)) {
+      if (auto base = matchLocalStackOffset(fn, e.operands[0], spReg); base) {
+        const int64_t delta = static_cast<int64_t>(imm);
+        return e.op == il::ExprOp::Add ? (*base + delta) : (*base - delta);
+      }
+    }
+    if (e.op == il::ExprOp::Add && fn.asConstant(e.operands[0], imm)) {
+      if (auto base = matchLocalStackOffset(fn, e.operands[1], spReg); base) {
+        return *base + static_cast<int64_t>(imm);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+bool exprReferencesReg(const il::Function& fn, il::ExprId root,
+                       il::RegId targetReg) {
+  std::vector<il::ExprId> work{root};
+  std::unordered_set<uint32_t> seen;
+  while (!work.empty()) {
+    const il::ExprId id = work.back();
+    work.pop_back();
+    if (!id.valid() || !seen.insert(id.index()).second) continue;
+    const il::Expr& e = fn.expr(id);
+    if (e.op == il::ExprOp::EntryReg &&
+        static_cast<uint32_t>(e.immediate) == targetReg.index()) {
+      return true;
+    }
+    for (unsigned i = 0; i < e.operandCount; ++i) {
+      work.push_back(e.operands[i]);
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool eliminateDeadStackSlotCycles(il::Function& function) {
+  const il::RegId spReg = function.registers().find("sp");
+  if (!spReg.valid()) {
+    return false;
+  }
+
+  struct SlotInfo {
+    int64_t offset = 0;
+    uint32_t widthBytes = 0;
+    std::vector<std::pair<il::BlockId, il::OpId>> stores;
+    std::vector<il::ValueId> loadValues;
+    bool escaped = false;
+  };
+
+  std::unordered_map<int64_t, SlotInfo> slots;
+  std::unordered_map<uint32_t, int64_t> loadValueToSlot;
+  std::unordered_set<uint32_t> candidateStoreOps;
+  bool wholeStackEscaped = false;
+
+  // Step 1: Identify non-escaped private local stack slots (sp + off, off < 0).
+  for (const il::BlockId bid : function.blockHandles()) {
+    for (const il::OpId oid : function.block(bid).ops) {
+      const il::Op& op = function.op(oid);
+      const auto operands = function.operands(op);
+      if (op.code == il::OpCode::Store && operands.size() >= 2) {
+        const auto off = matchLocalStackOffset(function, operands[0], spReg);
+        if (off.has_value() && *off < 0 && op.type.bits() >= 8) {
+          SlotInfo& info = slots[*off];
+          info.offset = *off;
+          const uint32_t bytes = (op.type.bits() + 7) / 8;
+          if (info.widthBytes != 0 && info.widthBytes != bytes) {
+            info.escaped = true;
+          }
+          info.widthBytes = std::max(info.widthBytes, bytes);
+          info.stores.emplace_back(bid, oid);
+          candidateStoreOps.insert(oid.index());
+        } else if (exprReferencesReg(function, operands[0], spReg)) {
+          // Dynamic stack-relative store could alias any local slot.
+          wholeStackEscaped = true;
+          break;
+        }
+        // Storing a stack pointer address into memory escapes that slot.
+        if (exprReferencesReg(function, operands[1], spReg)) {
+          wholeStackEscaped = true;
+          break;
+        }
+      } else if (op.code == il::OpCode::Load && !operands.empty()) {
+        const auto off = matchLocalStackOffset(function, operands[0], spReg);
+        if (off.has_value() && *off < 0 && op.type.bits() >= 8) {
+          SlotInfo& info = slots[*off];
+          info.offset = *off;
+          const uint32_t bytes = (op.type.bits() + 7) / 8;
+          if (info.widthBytes != 0 && info.widthBytes != bytes) {
+            info.escaped = true;
+          }
+          info.widthBytes = std::max(info.widthBytes, bytes);
+          if (op.result.valid()) {
+            info.loadValues.push_back(op.result);
+            loadValueToSlot[op.result.index()] = *off;
+          }
+        } else if (exprReferencesReg(function, operands[0], spReg)) {
+          wholeStackEscaped = true;
+          break;
+        }
+      } else {
+        // Any other op (Call, Intrinsic, Phi, Return, etc.) taking a
+        // stack-derived address conservatively escapes the local frame.
+        for (const il::ExprId e : operands) {
+          if (exprReferencesReg(function, e, spReg)) {
+            if (auto off = matchLocalStackOffset(function, e, spReg); off) {
+              if (*off < 0) {
+                slots[*off].escaped = true;
+              }
+            }
+            // Calls/Intrinsics/Branches receiving a stack address escape it.
+            if (op.code == il::OpCode::Call || op.code == il::OpCode::Intrinsic ||
+                op.code == il::OpCode::Return) {
+              wholeStackEscaped = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (wholeStackEscaped) return false;
+  }
+
+  if (slots.empty()) return false;
+
+  // Check for overlapping local slot byte ranges; mark overlapping slots escaped.
+  std::vector<std::pair<int64_t, uint32_t>> intervals;
+  intervals.reserve(slots.size());
+  for (const auto& [off, info] : slots) {
+    intervals.emplace_back(off, info.widthBytes);
+  }
+  std::sort(intervals.begin(), intervals.end());
+  for (std::size_t i = 1; i < intervals.size(); ++i) {
+    const int64_t prevEnd =
+        intervals[i - 1].first + static_cast<int64_t>(intervals[i - 1].second);
+    if (intervals[i].first < prevEnd) {
+      slots[intervals[i - 1].first].escaped = true;
+      slots[intervals[i].first].escaped = true;
+    }
+  }
+
+  // Step 2: Demand-driven reachability from all true observable roots
+  // (excluding stores to non-escaped candidate local stack slots).
+  std::vector<uint8_t> neededVal(function.valueCount(), 0);
+  std::vector<uint8_t> visitedExpr(function.exprCount(), 0);
+  std::unordered_set<int64_t> liveSlots;
+  std::vector<il::ValueId> valWork;
+  std::vector<il::ExprId> exprWork;
+
+  auto markExpr = [&](il::ExprId root) {
+    exprWork.clear();
+    exprWork.push_back(root);
+    while (!exprWork.empty()) {
+      const il::ExprId id = exprWork.back();
+      exprWork.pop_back();
+      const uint32_t idx = id.index();
+      if (idx >= visitedExpr.size()) {
+        visitedExpr.resize(std::max<std::size_t>(function.exprCount(), idx + 1), 0);
+      }
+      if (visitedExpr[idx] != 0) continue;
+      visitedExpr[idx] = 1;
+      const il::Expr& e = function.expr(id);
+      if (e.op == il::ExprOp::Value) {
+        const il::ValueId vid{static_cast<uint32_t>(e.immediate)};
+        if (vid.valid() && vid.index() < neededVal.size() &&
+            neededVal[vid.index()] == 0) {
+          neededVal[vid.index()] = 1;
+          valWork.push_back(vid);
+        }
+        continue;
+      }
+      for (unsigned i = 0; i < e.operandCount; ++i) {
+        exprWork.push_back(e.operands[i]);
+      }
+    }
+  };
+
+  // Seed observable roots.
+  for (const il::BlockId bid : function.blockHandles()) {
+    for (const il::OpId oid : function.block(bid).ops) {
+      const il::Op& op = function.op(oid);
+      if (!il::hasSideEffects(op.code) && !op.isTerminator()) continue;
+      if (op.code == il::OpCode::Store && candidateStoreOps.contains(oid.index())) {
+        const auto off = matchLocalStackOffset(function, function.operands(op)[0], spReg);
+        if (off.has_value() && !slots[*off].escaped) {
+          continue;  // Non-escaped candidate store: only live if its slot is live.
+        }
+      }
+      for (const il::ExprId e : function.operands(op)) {
+        markExpr(e);
+      }
+    }
+  }
+
+  // Propagate liveness across SSA values and live local stack slots.
+  while (!valWork.empty()) {
+    const il::ValueId vid = valWork.back();
+    valWork.pop_back();
+
+    // If this live value came from loading a candidate slot, that slot is live!
+    if (const auto it = loadValueToSlot.find(vid.index());
+        it != loadValueToSlot.end()) {
+      const int64_t slotOff = it->second;
+      if (liveSlots.insert(slotOff).second) {
+        for (const auto& [sBid, sOid] : slots[slotOff].stores) {
+          (void)sBid;
+          const il::Op& storeOp = function.op(sOid);
+          for (const il::ExprId e : function.operands(storeOp)) {
+            markExpr(e);
+          }
+        }
+      }
+    }
+
+    const il::ValueInfo& info = function.value(vid);
+    if (!info.definition.valid() || !function.hasOp(info.definition)) continue;
+    for (const il::ExprId e : function.operands(function.op(info.definition))) {
+      markExpr(e);
+    }
+  }
+
+  // Step 3: Pushan §6.1 S3 — only eliminate non-escaped local stack slots that
+  // are truly self-referencing (i.e. have at least one Load AND at least one
+  // Store whose stored value transitively depends on a dead candidate slot's
+  // Load). Ordinary write-only locals (such as outgoing stack arguments or
+  // prologue saves with no reload) are left untouched for stack-prop / vars.
+  auto storeDependsOnDeadLoad = [&](il::OpId storeOpId) -> bool {
+    const il::Op& sop = function.op(storeOpId);
+    const auto sops = function.operands(sop);
+    if (sops.size() < 2) return false;
+    std::vector<il::ExprId> eWork{sops[1]};
+    std::unordered_set<uint32_t> eSeen;
+    std::unordered_set<uint32_t> vSeen;
+    while (!eWork.empty()) {
+      const il::ExprId eid = eWork.back();
+      eWork.pop_back();
+      if (!eid.valid() || !eSeen.insert(eid.index()).second) continue;
+      const il::Expr& e = function.expr(eid);
+      if (e.op == il::ExprOp::Value) {
+        const il::ValueId vid{static_cast<uint32_t>(e.immediate)};
+        if (!vid.valid() || !vSeen.insert(vid.index()).second) continue;
+        if (const auto lit = loadValueToSlot.find(vid.index());
+            lit != loadValueToSlot.end() && !liveSlots.contains(lit->second)) {
+          return true;
+        }
+        const il::ValueInfo& vinfo = function.value(vid);
+        if (vinfo.definition.valid() && function.hasOp(vinfo.definition)) {
+          for (const il::ExprId dep :
+               function.operands(function.op(vinfo.definition))) {
+            eWork.push_back(dep);
+          }
+        }
+        continue;
+      }
+      for (unsigned i = 0; i < e.operandCount; ++i) {
+        eWork.push_back(e.operands[i]);
+      }
+    }
+    return false;
+  };
+
+  std::vector<std::pair<il::BlockId, il::OpId>> deadStores;
+  for (const auto& [off, info] : slots) {
+    if (info.escaped || info.stores.empty() || info.loadValues.empty() ||
+        liveSlots.contains(off)) {
+      continue;
+    }
+    bool selfReferencing = false;
+    for (const auto& [bid, oid] : info.stores) {
+      (void)bid;
+      if (storeDependsOnDeadLoad(oid)) {
+        selfReferencing = true;
+        break;
+      }
+    }
+    if (!selfReferencing) continue;
+    for (const auto& [bid, oid] : info.stores) {
+      deadStores.emplace_back(bid, oid);
+    }
+  }
+
+  if (deadStores.empty()) return false;
+  for (const auto& [bid, oid] : deadStores) {
+    function.removeOp(bid, oid);
+  }
+  return true;
+}
 
 }  // namespace xdec::passes

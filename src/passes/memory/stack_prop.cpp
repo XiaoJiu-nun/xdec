@@ -573,7 +573,7 @@ class StackProp {
       return false;
     };
 
-    ValueSubst domSubst;
+    TransitiveSubst domSubst;
     std::vector<std::pair<il::BlockId, il::OpId>> domForwarded;
     std::unordered_set<il::ValueId> pendingRemoved;
 
@@ -767,7 +767,7 @@ class StackProp {
     // of these operands (to pre-substitute store data) before this loop
     // could have known they were forwardable. Reusing it would return those
     // stale, unsubstituted answers forever. A fresh map has no such history.
-    ValueSubst globalSubst;
+    TransitiveSubst globalSubst;
     std::vector<std::pair<il::BlockId, il::OpId>> globallyForwarded;
     for (const il::BlockId blockId : function_.blockHandles()) {
       for (const il::OpId opId : function_.block(blockId).ops) {
@@ -807,7 +807,7 @@ class StackProp {
 
   /// Rewrites every use of a forwarded load's value with the stored
   /// expression, then removes the loads themselves.
-  bool applySubstAndRemove(ValueSubst& subst,
+  bool applySubstAndRemove(TransitiveSubst& subst,
                            const std::vector<std::pair<il::BlockId, il::OpId>>& toRemove) {
     if (toRemove.empty()) {
       return false;
@@ -830,10 +830,53 @@ class StackProp {
         }
       }
     }
-    for (const auto& [blockId, opId] : toRemove) {
-      function_.removeOp(blockId, opId);
+    // Collect any values still referenced after transitive substitution (e.g.
+    // cycle-broken Phi edges) so we never delete an op whose result is live.
+    std::unordered_set<uint32_t> toRemoveOps;
+    toRemoveOps.reserve(toRemove.size());
+    for (const auto& [bid, oid] : toRemove) {
+      (void)bid;
+      toRemoveOps.insert(oid.index());
     }
-    return true;
+    std::unordered_set<uint32_t> stillReferenced;
+    std::vector<uint8_t> seenExpr(function_.exprCount(), 0);
+    std::vector<il::ExprId> eWork;
+    for (const il::BlockId blockId : function_.blockHandles()) {
+      for (const il::OpId opId : function_.block(blockId).ops) {
+        if (toRemoveOps.contains(opId.index())) continue;
+        for (const il::ExprId root : function_.operands(function_.op(opId))) {
+          eWork.push_back(root);
+          while (!eWork.empty()) {
+            const il::ExprId eid = eWork.back();
+            eWork.pop_back();
+            if (!eid.valid()) continue;
+            if (eid.index() >= seenExpr.size()) {
+              seenExpr.resize(eid.index() + 1, 0);
+            }
+            if (seenExpr[eid.index()] != 0) continue;
+            seenExpr[eid.index()] = 1;
+            const il::Expr& e = function_.expr(eid);
+            if (e.op == il::ExprOp::Value) {
+              stillReferenced.insert(static_cast<uint32_t>(e.immediate));
+              continue;
+            }
+            for (unsigned i = 0; i < e.operandCount; ++i) {
+              eWork.push_back(e.operands[i]);
+            }
+          }
+        }
+      }
+    }
+    bool removedAny = false;
+    for (const auto& [blockId, opId] : toRemove) {
+      const il::ValueId res = function_.op(opId).result;
+      if (res.valid() && stillReferenced.contains(res.index())) {
+        continue;
+      }
+      function_.removeOp(blockId, opId);
+      removedAny = true;
+    }
+    return removedAny;
   }
 
   /// True when `addr` is provably a heap allocation or null/global pointer
@@ -942,7 +985,7 @@ class StackProp {
   analysis::CallNameSources nameSources_;
   analysis::StackFrame frame_;
   il::ExprId spLeaf_;
-  ValueSubst subst_;
+  TransitiveSubst subst_;
   std::vector<std::pair<il::BlockId, il::OpId>> forwarded_;
   bool canonicalized_ = false;
 };

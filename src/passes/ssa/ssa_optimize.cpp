@@ -79,7 +79,8 @@ class SsaOptimize final : public pass::FunctionPass {
     XDEC_LOG_DEBUG(optimizeLog(), "  phi-trampolines {}ms{}", trampMs,
                    elidedTrampolines ? " changed" : "");
     const bool collected = subPhase("dce", [&] {
-      bool any = ssaDce(function);
+      bool any = eliminateDeadStackSlotCycles(function);
+      any |= ssaDce(function);
       any |= deadUntrackedRegWrites(function, callNameSources(context));
       return any;
     });

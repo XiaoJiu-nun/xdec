@@ -483,6 +483,38 @@ class Algebra {
       return function_.binary(il::ExprOp::Sub, inner.operands[0],
                               function_.constant(expr.type, 1));
     }
+    // Two's-complement negation-wrapped arithmetic (Pushan §7 Fig. 6,
+    // commonly used to obfuscate stack pointer adjustments):
+    //   ~(~x + c)   -> x - c
+    //   ~(c + ~x)   -> x - c
+    //   ~(~x + ~y)  -> x + y + 1
+    //   ~(~x - c)   -> x + c
+    //   ~(~x - y)   -> x + y
+    if (expr.type.isScalarInteger() && inner.operandCount == 2) {
+      const il::ExprId a = inner.operands[0];
+      const il::ExprId b = inner.operands[1];
+      const il::Expr ea = function_.expr(a);
+      const il::Expr eb = function_.expr(b);
+      if (inner.op == il::ExprOp::Add) {
+        if (ea.op == il::ExprOp::Not && eb.op == il::ExprOp::Not) {
+          const il::ExprId sum =
+              function_.binary(il::ExprOp::Add, ea.operands[0], eb.operands[0]);
+          return function_.binary(il::ExprOp::Add, sum,
+                                  function_.constant(expr.type, 1));
+        }
+        uint64_t k = 0;
+        if (ea.op == il::ExprOp::Not && function_.asConstant(b, k)) {
+          return function_.binary(il::ExprOp::Sub, ea.operands[0], b);
+        }
+        if (eb.op == il::ExprOp::Not && function_.asConstant(a, k)) {
+          return function_.binary(il::ExprOp::Sub, eb.operands[0], a);
+        }
+      } else if (inner.op == il::ExprOp::Sub) {
+        if (ea.op == il::ExprOp::Not) {
+          return function_.binary(il::ExprOp::Add, ea.operands[0], b);
+        }
+      }
+    }
     if (expr.type.isBoolean()) {
       if (const il::ExprId neg = analysis::negatePredicate(function_, expr.operands[0]);
           neg.valid() && neg != unchanged(expr)) {
