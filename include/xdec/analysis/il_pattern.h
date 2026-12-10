@@ -36,6 +36,8 @@ class PatExpr {
     Load,
     AddOffset,
     AddConst,
+    UnwrapCast,
+    IndexedSlot,
   };
 
   struct Node {
@@ -45,6 +47,7 @@ class PatExpr {
     int64_t fixedOffset = 0;
     std::string capture;
     std::string opCapture;
+    std::string offsetCapture;
     std::vector<PatExpr> children;
   };
 
@@ -66,6 +69,11 @@ class PatExpr {
                                          std::string capture = {});
   [[nodiscard]] static PatExpr addConst(PatExpr base, int64_t offset,
                                         std::string capture = {});
+  [[nodiscard]] static PatExpr unwrapCast(PatExpr inner, std::string capture = {});
+  [[nodiscard]] static PatExpr indexedSlot(PatExpr base, PatExpr index,
+                                           std::string scaleCapture = {},
+                                           std::string offsetCapture = {},
+                                           std::string capture = {});
 
   [[nodiscard]] const Node* node() const noexcept { return node_.get(); }
   [[nodiscard]] explicit operator bool() const noexcept { return node_ != nullptr; }
@@ -131,6 +139,27 @@ enum class VmHandlerKind : uint8_t {
   RegLoadConst,
   VmCondJump,
   VmCall,
+  StackPushReg,
+  StackCmp,
+  StackLoadLocal,
+  StackStoreLocal,
+  StackAdj,
+  RegBinOpImm,
+  RegLoadMem,
+  RegStoreMem,
+  RegCast,
+  RegCmp,
+  RegFloatBinOp,
+  VmJump,
+  VmRet,
+  VmSyscall,
+  DispatcherOverhead,
+};
+
+struct VmBitfieldUse {
+  uint32_t shift = 0;
+  uint64_t mask = 0;
+  std::string role;
 };
 
 struct VmHandlerMatch {
@@ -138,6 +167,11 @@ struct VmHandlerMatch {
   il::ExprOp aluOp = il::ExprOp::Const;
   il::BlockId block{};
   MatchBindings bindings;
+  uint8_t confidence = 0;
+  std::string note;
+  std::vector<il::BlockId> sliceBlocks;
+  std::vector<VmBitfieldUse> bitfields;
+  std::vector<std::string> effects;
 };
 
 /// Human-readable name for a `VmHandlerKind`.

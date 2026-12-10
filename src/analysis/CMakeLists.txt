@@ -16,6 +16,7 @@ xdec_add_library(xdec_analysis
     execution_coverage.cpp
     expr_reuse.cpp
     guard_cascade.cpp
+    guided_sym_exec.cpp
     il_pattern.cpp
     image_eval.cpp
     image_literals.cpp
@@ -47,6 +48,10 @@ xdec_add_library(xdec_analysis
     typed_variables.cpp
     value_uses.cpp
     variables.cpp
+    vm_analysis.cpp
+    vm_analysis_rules.cpp
+    vm_discover.cpp
+    vm_semantic_probe.cpp
     vtable_call.cpp
     xrefs.cpp
   DEPS
