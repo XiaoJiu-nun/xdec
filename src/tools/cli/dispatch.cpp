@@ -36,6 +36,7 @@ int commandObserve(std::string_view path, uint64_t address,
                     std::span<const std::string_view> options);
 int commandDecompile(std::string_view path, std::span<const std::string_view> args);
 int commandVmScan(std::string_view path, std::span<const std::string_view> args);
+int commandVmUnroll(std::string_view path, std::span<const std::string_view> args);
 int commandTypes(std::span<const std::string_view> args);
 int commandCoverage(std::string_view path, uint64_t limit);
 int commandLogCategories();
@@ -260,6 +261,13 @@ int dispatch(std::span<const std::string_view> args) {
       return usage();
     }
     return commandVmScan(args[1], std::span<const std::string_view>{args}.subspan(2));
+  }
+  if (command == "vm-unroll") {
+    if (!requireArgs(3)) {
+      printError("vm-unroll needs <binary> <entry> [--vpc-reg <r> | --vpc-slot <r>:<off> | --vpc-global <va>]");
+      return usage();
+    }
+    return commandVmUnroll(args[1], std::span<const std::string_view>{args}.subspan(2));
   }
   if (command == "read" || command == "disasm" || command == "lift") {
     if (!requireArgs(3)) {

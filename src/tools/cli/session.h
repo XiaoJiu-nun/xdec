@@ -209,4 +209,13 @@ struct SessionContext : ToolSession {
   void buildEntryRegFacts(const std::filesystem::path& binaryPath);
 };
 
+/// Emulates optional `.init_array` constructors and explicit `--emu-init`
+/// routines, applying in-image memory writes as runtime overlays on `image`.
+bool applyInitEmulationOverlays(BinaryImage& image,
+                                const xdec::spec::SpecEngine& engine,
+                                std::span<const uint64_t> initAddrs,
+                                bool runInitArray,
+                                std::string_view backendName,
+                                uint64_t budget);
+
 }  // namespace xdec::cli

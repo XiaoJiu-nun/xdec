@@ -44,6 +44,10 @@
 #include "xdec/devirt/memory.h"
 #include "xdec/devirt/oracle.h"
 #include "xdec/devirt/vm_lifter.h"
+#include "xdec/devirt/vpc_unroller.h"
+#include "xdec/exec/emulator.h"
+#include "xdec/exec/image_emu.h"
+#include "xdec/exec/vm_emu_probe.h"
 #include "xdec/il/printer.h"
 #include "xdec/pass/observe.h"
 #include "xdec/pass/registry.h"
@@ -109,6 +113,64 @@ namespace {
 }
 
 }  // namespace
+
+bool applyInitEmulationOverlays(BinaryImage& image,
+                                const xdec::spec::SpecEngine& engine,
+                                std::span<const uint64_t> initAddrs,
+                                bool runInitArray,
+                                std::string_view backendName,
+                                uint64_t budget) {
+  std::vector<uint64_t> allAddrs;
+  if (runInitArray) {
+    allAddrs = xdec::exec::collectInitArrayEntries(image);
+    std::fprintf(stderr, "[emu-init-array] discovered %zu constructor(s)\n",
+                 allAddrs.size());
+  }
+  allAddrs.insert(allAddrs.end(), initAddrs.begin(), initAddrs.end());
+  if (allAddrs.empty()) return true;
+
+  xdec::exec::ExecBlockCache sharedCache;
+  uint64_t totalPatched = 0;
+  std::size_t totalSucceeded = 0;
+  for (uint64_t entryVa : allAddrs) {
+    xdec::exec::InitEmulationOptions opts;
+    opts.entryVa = entryVa;
+    opts.backendName = std::string(backendName);
+    opts.maxInstructions = budget;
+    opts.sharedBlockCache = &sharedCache;
+    auto res = xdec::exec::emulateInitToOverlay(image, engine, opts);
+    if (!res) {
+      if (runInitArray) continue;
+      printError("emu-init at {:#x} failed: {}", entryVa, res.error().message());
+      return false;
+    }
+    if (!res->patches.empty()) {
+      image.applyOverlayPatches(res->patches);
+      totalPatched += res->patchedBytes;
+      ++totalSucceeded;
+    }
+    if (!runInitArray || !res->patches.empty()) {
+      std::fprintf(stderr,
+                   "[emu-init] 0x%llx backend=%.*s stop=%.*s insns=%llu patched=%llu bytes (%zu ranges)\n",
+                   static_cast<unsigned long long>(entryVa),
+                   static_cast<int>(backendName.size()), backendName.data(),
+                   static_cast<int>(xdec::exec::toString(res->run.stop).size()),
+                   xdec::exec::toString(res->run.stop).data(),
+                   static_cast<unsigned long long>(res->run.instructions),
+                   static_cast<unsigned long long>(res->patchedBytes),
+                   res->patches.size());
+    }
+  }
+  if (runInitArray) {
+    std::fprintf(stderr,
+                 "[emu-init-array] summary: %zu/%zu mutated image, total patched=%llu bytes\n",
+                 totalSucceeded, allAddrs.size(),
+                 static_cast<unsigned long long>(totalPatched));
+  }
+  return true;
+}
+
+
 
 /// Times a CLI-only diagnostic (`--reuse-report`/`--emit-report`) as an
 /// "emit" span, like decompileToC's own stages (see xdec/decompile/emit.h).
@@ -348,6 +410,10 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
   std::string helpersHeader{"xdec_helpers.h"};
   bool indexedArgumentNames = true;
   bool securityHintsAsComments = true;
+  std::vector<uint64_t> emuInitAddrs;
+  bool emuInitArray = false;
+  std::string emuBackend{"xdec"};
+  uint64_t emuBudget = 200000;
   bool verboseNotes = false;
   bool objcSyntax = true;
   bool defaultPlugins = true;
@@ -597,6 +663,24 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
         return 1;
       }
       ipaMaxFuncs = static_cast<std::size_t>(n);
+    } else if (option == "--emu-init") {
+      uint64_t addr = 0;
+      if (!parseNumber(value(), addr)) {
+        printError("invalid address for '--emu-init'");
+        return 1;
+      }
+      emuInitAddrs.push_back(addr);
+    } else if (option == "--emu-init-array") {
+      emuInitArray = true;
+    } else if (option == "--emu-backend") {
+      emuBackend = std::string(value());
+    } else if (option == "--emu-budget") {
+      uint64_t n = 0;
+      if (!parseNumber(value(), n) || n == 0) {
+        printError("'--emu-budget' expects a positive integer");
+        return 1;
+      }
+      emuBudget = n;
     } else {
       printError("unknown decompile option '{}'", option);
       return 1;
@@ -614,6 +698,10 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
   auto session = SessionContext::open(path, loadOptions);
   if (!session) {
     return reportError(session.error());
+  }
+  if (!applyInitEmulationOverlays(*session->image, *session->engine,
+                                  emuInitAddrs, emuInitArray, emuBackend, emuBudget)) {
+    return 1;
   }
   const BinaryImage& image = *session->image;
   const xdec::spec::SpecEngine& engine = *session->engine;
@@ -1253,990 +1341,6 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
   note("decompile-batch: {} succeeded, {} failed (of {})", okCount.load(), failCount.load(),
        targetAddresses.size());
   return failCount.load() == 0 ? 0 : 1;
-}
-
-int commandVmScan(std::string_view path, std::span<const std::string_view> options) {
-  std::optional<uint64_t> dispatcherAddr;
-  std::string symbolName;
-  std::optional<uint64_t> tableAddr;
-  uint64_t tableCount = 0;
-  uint64_t tableStride = 8;
-  std::optional<uint64_t> baseAddr;
-  uint64_t rounds = 4;
-  bool jsonOut = false;
-  bool noDefaultPlugins = false;
-  bool autoDiscover = false;
-  bool autoScan = false;
-  bool bridgeSlices = false;
-  uint64_t bridgeIters = 3;
-  bool runSpecialize = false;
-  bool noHelpers = false;
-  bool forceDeep = false;
-  bool noDeep = false;
-  uint64_t deepCap = 256;
-  std::optional<uint64_t> devirtVa;
-  std::optional<uint64_t> bootstrapVa;
-  uint64_t bcCount = 256;
-  std::optional<uint32_t> bcWidth;
-  std::string devirtOutPath;
-  std::vector<std::string> pluginPaths;
-
-  std::size_t i = 0;
-  if (i < options.size() && !options[i].starts_with("-")) {
-    uint64_t addr = 0;
-    if (!parseNumber(options[i], addr)) {
-      printError("'{}' is not a valid address", options[i]);
-      return 1;
-    }
-    dispatcherAddr = addr;
-    ++i;
-  }
-  while (i < options.size()) {
-    const std::string_view opt = options[i++];
-    auto takeValue = [&](std::string_view flag, std::string_view& out) -> bool {
-      if (i >= options.size()) {
-        printError("{} requires an argument", flag);
-        return false;
-      }
-      out = options[i++];
-      return true;
-    };
-    if (opt == "-s" || opt == "--symbol") {
-      std::string_view v;
-      if (!takeValue(opt, v)) return 1;
-      symbolName = std::string(v);
-    } else if (opt == "--table") {
-      std::string_view v;
-      if (!takeValue(opt, v)) return 1;
-      uint64_t addr = 0;
-      if (!parseNumber(v, addr)) {
-        printError("'{}' is not a valid --table address", v);
-        return 1;
-      }
-      tableAddr = addr;
-    } else if (opt == "--count") {
-      std::string_view v;
-      if (!takeValue(opt, v)) return 1;
-      if (!parseNumber(v, tableCount) || tableCount == 0 || tableCount > 4096) {
-        printError("invalid --count '{}' (expected 1..4096)", v);
-        return 1;
-      }
-    } else if (opt == "--stride") {
-      std::string_view v;
-      if (!takeValue(opt, v)) return 1;
-      if (!parseNumber(v, tableStride) || (tableStride != 4 && tableStride != 8)) {
-        printError("invalid --stride '{}' (expected 4 or 8)", v);
-        return 1;
-      }
-    } else if (opt == "--base") {
-      std::string_view v;
-      if (!takeValue(opt, v)) return 1;
-      uint64_t addr = 0;
-      if (!parseNumber(v, addr)) {
-        printError("'{}' is not a valid --base address", v);
-        return 1;
-      }
-      baseAddr = addr;
-    } else if (opt == "--rounds") {
-      std::string_view v;
-      if (!takeValue(opt, v)) return 1;
-      if (!parseNumber(v, rounds) || rounds == 0) {
-        printError("invalid --rounds '{}'", v);
-        return 1;
-      }
-    } else if (opt == "--plugin") {
-      std::string_view v;
-      if (!takeValue(opt, v)) return 1;
-      pluginPaths.emplace_back(v);
-    } else if (opt == "--no-default-plugins") {
-      noDefaultPlugins = true;
-    } else if (opt == "--auto") {
-      autoDiscover = true;
-    } else if (opt == "--auto-scan") {
-      autoDiscover = true;
-      autoScan = true;
-    } else if (opt == "--bridge") {
-      bridgeSlices = true;
-    } else if (opt == "--bridge-iters") {
-      std::string_view v;
-      if (!takeValue(opt, v)) return 1;
-      if (!parseNumber(v, bridgeIters) || bridgeIters == 0 || bridgeIters > 16) {
-        printError("invalid --bridge-iters '{}' (expected 1..16)", v);
-        return 1;
-      }
-      bridgeSlices = true;
-    } else if (opt == "--specialize") {
-      runSpecialize = true;
-    } else if (opt == "--no-helpers") {
-      noHelpers = true;
-    } else if (opt == "--deep") {
-      forceDeep = true;
-    } else if (opt == "--no-deep") {
-      noDeep = true;
-    } else if (opt == "--deep-cap") {
-      std::string_view v;
-      if (!takeValue(opt, v)) return 1;
-      if (!parseNumber(v, deepCap) || deepCap < 16 || deepCap > 2048) {
-        printError("invalid --deep-cap '{}' (expected 16..2048)", v);
-        return 1;
-      }
-    } else if (opt == "--devirt") {
-      std::string_view v;
-      if (!takeValue(opt, v)) return 1;
-      uint64_t addr = 0;
-      if (!parseNumber(v, addr)) {
-        printError("'{}' is not a valid --devirt address", v);
-        return 1;
-      }
-      devirtVa = addr;
-    } else if (opt == "--bootstrap") {
-      std::string_view v;
-      if (!takeValue(opt, v)) return 1;
-      uint64_t addr = 0;
-      if (!parseNumber(v, addr)) {
-        printError("'{}' is not a valid --bootstrap address", v);
-        return 1;
-      }
-      bootstrapVa = addr;
-    } else if (opt == "--bc-count") {
-      std::string_view v;
-      if (!takeValue(opt, v)) return 1;
-      if (!parseNumber(v, bcCount) || bcCount == 0 || bcCount > 8192) {
-        printError("invalid --bc-count '{}'", v);
-        return 1;
-      }
-    } else if (opt == "--bc-width") {
-      std::string_view v;
-      if (!takeValue(opt, v)) return 1;
-      uint64_t w = 0;
-      if (!parseNumber(v, w) || (w != 1 && w != 2 && w != 4 && w != 8)) {
-        printError("invalid --bc-width '{}' (expected 1, 2, 4, or 8)", v);
-        return 1;
-      }
-      bcWidth = static_cast<uint32_t>(w);
-    } else if (opt == "-o" || opt == "--output") {
-      std::string_view v;
-      if (!takeValue(opt, v)) return 1;
-      devirtOutPath = std::string(v);
-    } else if (opt == "--json") {
-      jsonOut = true;
-    } else {
-      printError("unknown vm-scan option '{}'", opt);
-      return 1;
-    }
-  }
-
-  if (!autoDiscover && !tableAddr.has_value() && !dispatcherAddr.has_value() &&
-      symbolName.empty()) {
-    printError(
-        "vm-scan needs <address>, -s <symbol>, --table <addr> --count <n>, or --auto");
-    return 1;
-  }
-  if (tableAddr.has_value() && tableCount == 0) {
-    printError("vm-scan --table requires --count <n>");
-    return 1;
-  }
-
-  SessionLoadOptions loadOptions;
-  auto session = SessionContext::open(path, loadOptions);
-  if (!session) {
-    return reportError(session.error());
-  }
-  const xdec::spec::SpecEngine& engine = *session->engine;
-  const BinaryImage& image = *session->image;
-  const xdec::ByteReader reader = session->reader();
-
-  if (autoDiscover) {
-    const xdec::analysis::VmDiscoveryResult disc =
-        xdec::analysis::discoverVmCandidates(image);
-    if (!autoScan) {
-      if (jsonOut) {
-        xdec::json::Value root = xdec::json::Value::object({});
-        xdec::json::Value darr = xdec::json::Value::array({});
-        for (const auto& d : disc.dispatchers) {
-          xdec::json::Value o = xdec::json::Value::object({});
-          o.set("va", xdec::json::Value(std::format("{:#x}", d.va)));
-          if (!d.symbolName.empty()) {
-            o.set("symbol", xdec::json::Value(d.symbolName));
-          }
-          o.set("indirectBranches",
-                xdec::json::Value(static_cast<int64_t>(d.indirectBranches)));
-          if (d.associatedTableVa.has_value()) {
-            o.set("tableVa",
-                  xdec::json::Value(std::format("{:#x}", *d.associatedTableVa)));
-            o.set("tableCount",
-                  xdec::json::Value(static_cast<int64_t>(d.associatedTableCount)));
-          }
-          o.set("score", xdec::json::Value(static_cast<int64_t>(d.score)));
-          darr.push(std::move(o));
-        }
-        xdec::json::Value tarr = xdec::json::Value::array({});
-        for (const auto& t : disc.tables) {
-          xdec::json::Value o = xdec::json::Value::object({});
-          o.set("tableVa", xdec::json::Value(std::format("{:#x}", t.tableVa)));
-          o.set("stride", xdec::json::Value(static_cast<int64_t>(t.stride)));
-          o.set("count", xdec::json::Value(static_cast<int64_t>(t.count)));
-          o.set("uniqueTargets",
-                xdec::json::Value(static_cast<int64_t>(t.uniqueTargets)));
-          o.set("section", xdec::json::Value(t.sectionName));
-          o.set("intraFunction", xdec::json::Value(t.looksIntraFunction));
-          if (t.suggestedDispatcherVa != 0) {
-            o.set("dispatcherVa", xdec::json::Value(std::format(
-                                      "{:#x}", t.suggestedDispatcherVa)));
-          }
-          o.set("score", xdec::json::Value(static_cast<int64_t>(t.score)));
-          tarr.push(std::move(o));
-        }
-        root.set("dispatchers", std::move(darr));
-        root.set("tables", std::move(tarr));
-        print("{}", root.dump(2));
-      } else {
-        print("vm-discover: {} dispatcher candidate(s), {} table candidate(s)",
-              disc.dispatchers.size(), disc.tables.size());
-        for (const auto& d : disc.dispatchers) {
-          std::string extra;
-          if (!d.symbolName.empty()) extra += std::format(" sym={}", d.symbolName);
-          if (d.indirectBranches > 0) {
-            extra += std::format(" br_reg~={}", d.indirectBranches);
-          }
-          if (d.associatedTableVa.has_value()) {
-            extra += std::format(" table={:#x}(n={})", *d.associatedTableVa,
-                                 d.associatedTableCount);
-          }
-          print("  disp  {:#010x}  score={:<5}{}", d.va, d.score, extra);
-        }
-        for (const auto& t : disc.tables) {
-          std::string hint;
-          if (t.looksIntraFunction && t.suggestedDispatcherVa != 0) {
-            hint = std::format("intra-fn disp={:#x}", t.suggestedDispatcherVa);
-          } else {
-            hint = t.looksIntraFunction ? "intra-fn" : "func-table";
-          }
-          print("  table {:#010x}  stride={} n={:<4} uniq={:<4} {:<14} {}",
-                t.tableVa, t.stride, t.count, t.uniqueTargets, t.sectionName, hint);
-        }
-      }
-      return 0;
-    }
-
-    if (!disc.dispatchers.empty()) {
-      dispatcherAddr = disc.dispatchers.front().va;
-      if (disc.dispatchers.front().associatedTableVa.has_value()) {
-        tableAddr = *disc.dispatchers.front().associatedTableVa;
-        tableCount = disc.dispatchers.front().associatedTableCount;
-        for (const auto& t : disc.tables) {
-          if (t.tableVa == *tableAddr) {
-            tableStride = t.stride;
-            break;
-          }
-        }
-      }
-    } else if (!disc.tables.empty()) {
-      tableAddr = disc.tables.front().tableVa;
-      tableCount = disc.tables.front().count;
-      tableStride = disc.tables.front().stride;
-      if (disc.tables.front().looksIntraFunction &&
-          disc.tables.front().suggestedDispatcherVa != 0) {
-        dispatcherAddr = disc.tables.front().suggestedDispatcherVa;
-      }
-    } else {
-      print("vm-discover: no VM candidates found");
-      return 0;
-    }
-  }
-
-  if (!symbolName.empty()) {
-    bool found = false;
-    for (const auto& sym : image.symbols()) {
-      if (sym.defined && sym.kind == xdec::binary::SymbolKind::Function &&
-          sym.name == symbolName) {
-        dispatcherAddr = sym.va;
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
-      printError("symbol '{}' not found", symbolName);
-      return 1;
-    }
-  }
-
-  std::vector<xdec::plugin::Plugin> plugins;
-  xdec::pass::Registry registry;
-  xdec::passes::registerBuiltinPasses(registry);
-  if (!noDefaultPlugins) {
-    if (const std::string p = xdec::defaultPluginPath("ollvm_deobf");
-        !p.empty() &&
-        std::find(pluginPaths.begin(), pluginPaths.end(), p) == pluginPaths.end()) {
-      pluginPaths.push_back(p);
-    }
-  }
-  for (const std::string& p : pluginPaths) {
-    auto loaded = xdec::plugin::Plugin::load(p, registry);
-    if (!loaded) {
-      return reportError(loaded.error());
-    }
-    plugins.push_back(std::move(*loaded));
-  }
-
-  xdec::analysis::VmAnalysisResult result;
-
-  xdec::decompile::DriverOptions driverOpts = session->driverOptions();
-  driverOpts.target = xdec::il::Maturity::Vars;
-  driverOpts.maxRounds = static_cast<unsigned>(rounds);
-  driverOpts.extendWhileProving = false;
-  driverOpts.sealUnresolvedBranches = true;
-
-  auto exprOpStr = [](xdec::il::ExprOp op) -> std::string_view {
-    return xdec::il::toString(op);
-  };
-
-  auto readHandlerTable = [&]() -> std::vector<std::pair<uint64_t, uint64_t>> {
-    std::vector<std::pair<uint64_t, uint64_t>> rawSlots;
-    const uint64_t base = baseAddr.value_or(*tableAddr);
-    rawSlots.reserve(static_cast<std::size_t>(tableCount));
-    for (uint64_t idx = 0; idx < tableCount; ++idx) {
-      const uint64_t slotVa = *tableAddr + idx * tableStride;
-      uint64_t targetVa = 0;
-      if (tableStride == 8) {
-        std::array<std::byte, 8> bytes{};
-        if (!reader(slotVa, std::span<std::byte>(bytes))) continue;
-        for (std::size_t b = 0; b < 8; ++b) {
-          targetVa |= static_cast<uint64_t>(static_cast<uint8_t>(bytes[b]))
-                      << (b * 8);
-        }
-      } else {
-        std::array<std::byte, 4> bytes{};
-        if (!reader(slotVa, std::span<std::byte>(bytes))) continue;
-        uint32_t raw = 0;
-        for (std::size_t b = 0; b < 4; ++b) {
-          raw |= static_cast<uint32_t>(static_cast<uint8_t>(bytes[b]))
-                 << (b * 8);
-        }
-        targetVa = static_cast<uint64_t>(
-            static_cast<int64_t>(base) + static_cast<int32_t>(raw));
-      }
-      if (targetVa == 0 || (driverOpts.memory.executable &&
-                            !driverOpts.memory.isExecutable(targetVa))) {
-        continue;
-      }
-      rawSlots.emplace_back(idx, targetVa);
-    }
-    return rawSlots;
-  };
-
-  const xdec::il::Function* dispatcherFn = nullptr;
-  std::unique_ptr<xdec::il::Function> ownedDispatcherFn;
-
-  const bool hasDispatcher = dispatcherAddr.has_value();
-  if (tableAddr.has_value() && !hasDispatcher) {
-    // Standalone handler functions referenced from a pointer/offset table.
-    const auto slots = readHandlerTable();
-    std::unordered_map<uint64_t, xdec::analysis::VmHandlerMatch> cache;
-    for (const auto& [idx, targetVa] : slots) {
-      auto [it, inserted] = cache.try_emplace(targetVa);
-      if (inserted) {
-        auto res = xdec::decompile::decompile(engine, reader, targetVa,
-                                              registry, driverOpts);
-        if (res && res->function) {
-          it->second = xdec::analysis::analyzeVmHandlerFunction(*res->function);
-        }
-      }
-      const auto& m = it->second;
-      if (m.kind == xdec::analysis::VmHandlerKind::DispatcherOverhead) {
-        ++result.overhead;
-      } else if (m.kind == xdec::analysis::VmHandlerKind::Unknown) {
-        ++result.unknown;
-      } else {
-        ++result.recognized;
-      }
-      result.entries.push_back(xdec::analysis::VmAnalyzedEntry{idx, targetVa, m});
-    }
-  } else {
-    // Dispatcher function (with optional intra-function handler jump table seeded).
-    std::vector<std::pair<uint64_t, uint64_t>> tableSlots;
-    if (tableAddr.has_value()) {
-      tableSlots = readHandlerTable();
-      driverOpts.seedEntries.reserve(tableSlots.size());
-      for (const auto& [idx, targetVa] : tableSlots) {
-        driverOpts.seedEntries.push_back(targetVa);
-      }
-      driverOpts.maxTotalEntries = std::max<std::size_t>(
-          driverOpts.maxTotalEntries, tableSlots.size() + 256);
-    }
-
-    auto res = xdec::decompile::decompile(engine, reader, *dispatcherAddr,
-                                          registry, driverOpts);
-    if (!res) {
-      return reportError(res.error());
-    }
-    if (!res->function) {
-      printError("vm-scan: decompile returned no function for {:#x}",
-                 *dispatcherAddr);
-      return 1;
-    }
-    ownedDispatcherFn = std::move(res->function);
-    dispatcherFn = ownedDispatcherFn.get();
-
-    // When no explicit --table was given, attempt IL-driven data-flow recovery
-    // of encoded / XORed / biased jump tables from IndirectBranch sites.
-    if (!tableAddr.has_value() && dispatcherFn != nullptr) {
-      const auto ilTables =
-          xdec::analysis::discoverEncodedTablesFromIL(*dispatcherFn, image);
-      if (!ilTables.empty()) {
-        const auto decoded =
-            xdec::analysis::decodeVmTableTargets(image, ilTables.front());
-        if (!decoded.empty()) {
-          tableSlots.reserve(decoded.size());
-          for (std::size_t k = 0; k < decoded.size(); ++k) {
-            tableSlots.emplace_back(k, decoded[k]);
-            driverOpts.seedEntries.push_back(decoded[k]);
-          }
-          driverOpts.maxTotalEntries = std::max<std::size_t>(
-              driverOpts.maxTotalEntries, driverOpts.seedEntries.size() + 256);
-          auto resTbl = xdec::decompile::decompile(engine, reader, *dispatcherAddr,
-                                                   registry, driverOpts);
-          if (resTbl && resTbl->function) {
-            ownedDispatcherFn = std::move(resTbl->function);
-            dispatcherFn = ownedDispatcherFn.get();
-          }
-        }
-      }
-    }
-
-    auto buildExplicit = [&]() {
-      std::vector<std::pair<uint64_t, xdec::il::BlockId>> explicitEntries;
-      if (!tableSlots.empty()) {
-        std::unordered_map<uint64_t, xdec::il::BlockId> blockByVa;
-        for (const xdec::il::BlockId bid : dispatcherFn->blockHandles()) {
-          blockByVa.try_emplace(dispatcherFn->block(bid).va, bid);
-        }
-        for (const auto& [idx, targetVa] : tableSlots) {
-          const auto bit = blockByVa.find(targetVa);
-          explicitEntries.emplace_back(
-              idx, bit != blockByVa.end() ? bit->second : xdec::il::BlockId{});
-        }
-      }
-      return explicitEntries;
-    };
-
-    std::vector<std::pair<uint64_t, xdec::il::BlockId>> explicitEntries =
-        buildExplicit();
-
-    if (bridgeSlices) {
-      std::set<uint64_t> knownSeedSet(driverOpts.seedEntries.begin(),
-                                      driverOpts.seedEntries.end());
-      for (uint64_t iter = 0; iter < bridgeIters; ++iter) {
-        std::vector<xdec::il::BlockId> sliceHeads;
-        std::unordered_set<uint32_t> stopSet;
-        for (const auto& [idx, bid] : explicitEntries) {
-          if (bid.valid()) {
-            sliceHeads.push_back(bid);
-            stopSet.insert(bid.index());
-          }
-        }
-        if (sliceHeads.empty()) {
-          for (const xdec::il::BlockId bid : dispatcherFn->blockHandles()) {
-            const auto& b = dispatcherFn->block(bid);
-            if (b.empty()) continue;
-            const auto& term = dispatcherFn->op(b.terminator());
-            if (term.code == xdec::il::OpCode::IndirectBranch &&
-                dispatcherFn->targets(term).size() >= 3) {
-              stopSet.insert(bid.index());
-              for (const auto tgt : dispatcherFn->targets(term)) {
-                sliceHeads.push_back(tgt);
-                stopSet.insert(tgt.index());
-              }
-            }
-          }
-        }
-        const std::vector<uint64_t> bridges =
-            xdec::analysis::discoverVmSliceBridges(
-                *dispatcherFn, reader, driverOpts.entryRegs, sliceHeads, stopSet);
-        std::size_t added = 0;
-        for (const uint64_t bva : bridges) {
-          if (knownSeedSet.insert(bva).second) {
-            driverOpts.seedEntries.push_back(bva);
-            ++added;
-          }
-        }
-        if (added == 0) {
-          break;
-        }
-        driverOpts.maxTotalEntries = std::max<std::size_t>(
-            driverOpts.maxTotalEntries, driverOpts.seedEntries.size() + 256);
-        auto res2 = xdec::decompile::decompile(engine, reader, *dispatcherAddr,
-                                               registry, driverOpts);
-        if (!res2 || !res2->function) {
-          break;
-        }
-        ownedDispatcherFn = std::move(res2->function);
-        dispatcherFn = ownedDispatcherFn.get();
-        explicitEntries = buildExplicit();
-      }
-    }
-
-    if (runSpecialize && dispatcherFn != nullptr) {
-      const auto prelimRes =
-          xdec::analysis::analyzeVmDispatcher(*dispatcherFn, explicitEntries);
-      std::size_t origCovered = 0;
-      for (const auto& [idx, bid] : explicitEntries) {
-        if (bid.valid()) ++origCovered;
-      }
-      xdec::decompile::DriverOptions cfgOpts = driverOpts;
-      cfgOpts.target = xdec::il::Maturity::Cfg;
-      if (auto cfgRes = xdec::decompile::decompile(engine, reader, *dispatcherAddr,
-                                                   registry, cfgOpts);
-          cfgRes && cfgRes->function) {
-        xdec::devirt::VmSpecializeOptions specOpts;
-        specOpts.profile = &prelimRes.profile;
-        specOpts.reader = reader;
-        specOpts.memoryFacts = driverOpts.memory;
-        specOpts.targetMaturity = xdec::il::Maturity::Vars;
-        if (auto specRes = xdec::devirt::specializeVmDispatcherIL(
-                *cfgRes->function, registry, specOpts);
-            specRes && *specRes) {
-          std::size_t specCovered = 0;
-          if (!tableSlots.empty()) {
-            std::unordered_set<uint64_t> specVas;
-            for (const xdec::il::BlockId bid : (*specRes)->blockHandles()) {
-              specVas.insert((*specRes)->block(bid).va);
-            }
-            for (const auto& [idx, targetVa] : tableSlots) {
-              if (specVas.contains(targetVa)) ++specCovered;
-            }
-          }
-          if (tableSlots.empty() || specCovered >= origCovered) {
-            ownedDispatcherFn = std::move(*specRes);
-            dispatcherFn = ownedDispatcherFn.get();
-            explicitEntries = buildExplicit();
-          }
-        }
-      }
-    }
-
-    xdec::analysis::VmHelperSummaryMap helperMap;
-    if (!noHelpers && dispatcherFn != nullptr) {
-      std::set<uint64_t> helperTargets;
-      for (const xdec::il::BlockId bid : dispatcherFn->blockHandles()) {
-        for (const xdec::il::OpId opId : dispatcherFn->block(bid).ops) {
-          const xdec::il::Op& op = dispatcherFn->op(opId);
-          if (op.code != xdec::il::OpCode::Call) continue;
-          const auto ops = dispatcherFn->operands(op);
-          uint64_t callVa = 0;
-          if (!ops.empty() && dispatcherFn->asConstant(ops[0], callVa) &&
-              callVa != *dispatcherAddr &&
-              driverOpts.memory.isExecutable(callVa)) {
-            if (const auto* sec = image.sectionAt(callVa);
-                sec != nullptr && sec->name != ".plt" && sec->name != ".plt.got" &&
-                sec->name != "__stubs") {
-              helperTargets.insert(callVa);
-            }
-          }
-        }
-      }
-      if (!helperTargets.empty() && helperTargets.size() <= 16) {
-        xdec::decompile::DriverOptions helperOpts = session->driverOptions();
-        helperOpts.target = xdec::il::Maturity::Ssa;
-        helperOpts.maxRounds = 1;
-        helperOpts.extendWhileProving = false;
-        helperOpts.sealUnresolvedBranches = true;
-        for (const uint64_t hVa : helperTargets) {
-          if (auto hRes = xdec::decompile::decompile(engine, reader, hVa,
-                                                     registry, helperOpts);
-              hRes && hRes->function) {
-            helperMap.emplace(
-                hVa, xdec::analysis::summarizeVmHelperFunction(*hRes->function, hVa));
-          }
-        }
-      }
-    }
-
-    xdec::analysis::VmAnalysisOptions vmOpts;
-    vmOpts.helperSummaries = helperMap.empty() ? nullptr : &helperMap;
-    result = xdec::analysis::analyzeVmDispatcher(*dispatcherFn, explicitEntries,
-                                                 vmOpts);
-    if (!tableSlots.empty() && result.entries.size() == tableSlots.size()) {
-      for (std::size_t k = 0; k < tableSlots.size(); ++k) {
-        if (result.entries[k].va == 0) {
-          result.entries[k].va = tableSlots[k].second;
-        }
-      }
-    }
-
-    // Isolated per-handler deep re-lifting fallback for unresolved, clipped,
-    // or overhead-only table handlers: lifting rooted at each handler's own entry
-    // restores dominator reachability and lets OLLVM/multi-hop indirect branches
-    // converge cleanly while stopping at neighboring handler entries or dispatch hubs.
-    if (!noDeep && !tableSlots.empty() &&
-        result.entries.size() == tableSlots.size()) {
-      uint64_t minT = *dispatcherAddr;
-      uint64_t maxT = *dispatcherAddr;
-      std::unordered_set<uint64_t> allTableVas;
-      allTableVas.reserve(tableSlots.size() + 1);
-      allTableVas.insert(*dispatcherAddr);
-      for (const auto& [idx, tva] : tableSlots) {
-        minT = std::min(minT, tva);
-        maxT = std::max(maxT, tva);
-        allTableVas.insert(tva);
-      }
-
-      uint64_t fenceStart = (minT > 0x2000) ? (minT - 0x2000) : minT;
-      uint64_t fenceEnd = maxT + 0x20000;
-      if (const auto* sec = image.sectionAt(*dispatcherAddr)) {
-        fenceStart = std::max(fenceStart, sec->va);
-        fenceEnd = std::min(fenceEnd, sec->endVa());
-      }
-
-      auto sliceHasOpaqueHole = [&](const xdec::analysis::VmHandlerMatch& m) {
-        for (const xdec::il::BlockId bid : m.sliceBlocks) {
-          if (!bid.valid() || !dispatcherFn->hasBlock(bid)) continue;
-          const auto& blk = dispatcherFn->block(bid);
-          if (blk.empty()) continue;
-          if (dispatcherFn->op(blk.terminator()).code ==
-              xdec::il::OpCode::Unimplemented) {
-            return true;
-          }
-        }
-        return false;
-      };
-
-      std::unordered_map<uint64_t, std::optional<xdec::analysis::VmHandlerMatch>>
-          deepCache;
-      bool updatedAny = false;
-      for (std::size_t k = 0; k < result.entries.size(); ++k) {
-        auto& entry = result.entries[k];
-        const bool needsDeep =
-            forceDeep ||
-            entry.match.kind == xdec::analysis::VmHandlerKind::Unknown ||
-            entry.match.kind == xdec::analysis::VmHandlerKind::DispatcherOverhead ||
-            sliceHasOpaqueHole(entry.match);
-        if (!needsDeep || entry.va == 0) continue;
-
-        auto [cit, inserted] = deepCache.try_emplace(entry.va);
-        if (inserted) {
-          xdec::decompile::DriverOptions isoOpts = session->driverOptions();
-          isoOpts.target = xdec::il::Maturity::Vars;
-          isoOpts.maxRounds = std::max<unsigned>(static_cast<unsigned>(rounds), 12);
-          isoOpts.maxTotalEntries = static_cast<std::size_t>(deepCap);
-          isoOpts.extendWhileProving = true;
-          isoOpts.sealUnresolvedBranches = true;
-          isoOpts.fence = xdec::decompile::FunctionFence{fenceStart, fenceEnd, true};
-          const uint64_t selfVa = entry.va;
-          isoOpts.discoveryFilter =
-              [selfVa, &allTableVas](uint64_t /*branchVa*/,
-                                     std::span<const uint64_t> cands)
-                  -> std::vector<uint64_t> {
-            // Do not walk into shared multi-way dispatch tables (> 5 targets).
-            if (cands.size() >= 6) {
-              return {};
-            }
-            std::vector<uint64_t> kept;
-            kept.reserve(cands.size());
-            for (const uint64_t va : cands) {
-              if (va != selfVa && allTableVas.contains(va)) {
-                continue;
-              }
-              kept.push_back(va);
-            }
-            return kept;
-          };
-
-          if (auto isoRes = xdec::decompile::decompile(
-                  engine, reader, selfVa, registry, isoOpts);
-              isoRes && isoRes->function) {
-            xdec::analysis::VmAnalysisOptions isoVmOpts = vmOpts;
-            isoVmOpts.profileOverride = &result.profile;
-            isoVmOpts.maxSliceBlocks =
-                static_cast<std::size_t>(std::max<uint64_t>(256, deepCap));
-            xdec::analysis::VmHandlerMatch deepMatch =
-                xdec::analysis::analyzeVmHandlerFunction(*isoRes->function,
-                                                         isoVmOpts);
-            if (deepMatch.kind != xdec::analysis::VmHandlerKind::Unknown) {
-              deepMatch.note =
-                  deepMatch.note.empty() ? "deep" : (deepMatch.note + "+deep");
-              cit->second = std::move(deepMatch);
-            }
-          }
-        }
-
-        if (cit->second.has_value()) {
-          const auto newKind = cit->second->kind;
-          const bool improves =
-              forceDeep ||
-              entry.match.kind == xdec::analysis::VmHandlerKind::Unknown ||
-              (entry.match.kind ==
-                   xdec::analysis::VmHandlerKind::DispatcherOverhead &&
-               newKind != xdec::analysis::VmHandlerKind::DispatcherOverhead) ||
-              (sliceHasOpaqueHole(entry.match) &&
-               newKind != xdec::analysis::VmHandlerKind::DispatcherOverhead);
-          if (improves) {
-            entry.match = *cit->second;
-            updatedAny = true;
-          }
-        }
-      }
-
-      if (updatedAny) {
-        result.recognized = 0;
-        result.overhead = 0;
-        result.unknown = 0;
-        for (const auto& entry : result.entries) {
-          if (entry.match.kind == xdec::analysis::VmHandlerKind::DispatcherOverhead) {
-            ++result.overhead;
-          } else if (entry.match.kind == xdec::analysis::VmHandlerKind::Unknown) {
-            ++result.unknown;
-          } else {
-            ++result.recognized;
-          }
-        }
-      }
-    }
-  }
-
-  std::optional<std::string> devirtCode;
-  if (devirtVa.has_value()) {
-    xdec::devirt::LayeredByteReader layered(reader, driverOpts.memory);
-    if (bootstrapVa.has_value()) {
-      auto bootRes = xdec::devirt::RuntimeOracle::runBootstrap(
-          engine, layered, *bootstrapVa, {}, 0x7fff0000ULL, 0xdeadbeef00ULL,
-          200'000, &layered, true);
-      if (!bootRes) {
-        return reportError(bootRes.error());
-      }
-    }
-    xdec::devirt::VmBytecodeLiftOptions bcOpts;
-    bcOpts.entryVa = *devirtVa;
-    bcOpts.maxInstructions = static_cast<std::size_t>(bcCount);
-    bcOpts.memory = &layered;
-    if (bcWidth.has_value()) {
-      bcOpts.encoding = xdec::devirt::VmBytecodeLifter::inferEncoding(result, bcWidth);
-    }
-    auto liftedBc = xdec::devirt::VmBytecodeLifter::lift(result, bcOpts);
-    if (!liftedBc) {
-      return reportError(liftedBc.error());
-    }
-    xdec::decompile::DecompileFromILOptions ilOpts;
-    ilOpts.abi = liftedBc->abi;
-    ilOpts.layeredMemory = &layered;
-    ilOpts.sealUnresolvedBranches = true;
-    auto decRes = xdec::decompile::decompileFromIL(
-        std::move(liftedBc->function), registry, ilOpts);
-    if (!decRes) {
-      return reportError(decRes.error());
-    }
-    devirtCode = std::move(decRes->cSource);
-    if (!devirtOutPath.empty()) {
-      std::ofstream outFile(devirtOutPath);
-      if (!outFile) {
-        printError("failed to open '{}' for writing", devirtOutPath);
-        return 1;
-      }
-      outFile << *devirtCode;
-    }
-  }
-
-  if (jsonOut) {
-    xdec::json::Value root = xdec::json::Value::object({});
-    if (devirtCode.has_value()) {
-      root.set("devirtC", xdec::json::Value(*devirtCode));
-    }
-    root.set("total",
-             xdec::json::Value(static_cast<int64_t>(result.entries.size())));
-    root.set("recognized",
-             xdec::json::Value(static_cast<int64_t>(result.recognized)));
-    root.set("overhead",
-             xdec::json::Value(static_cast<int64_t>(result.overhead)));
-    root.set("unknown",
-             xdec::json::Value(static_cast<int64_t>(result.unknown)));
-    if (dispatcherFn != nullptr) {
-      xdec::json::Value profObj = xdec::json::Value::object({});
-      if (result.profile.primaryCtxBase.has_value()) {
-        profObj.set("ctx", xdec::json::Value(xdec::analysis::formatCanonicalBase(
-                               *dispatcherFn, *result.profile.primaryCtxBase)));
-      }
-      if (result.profile.vspSlot.has_value()) {
-        profObj.set("vsp", xdec::json::Value(xdec::analysis::formatCanonicalSlot(
-                               *dispatcherFn, *result.profile.vspSlot)));
-        profObj.set("stackStride",
-                    xdec::json::Value(result.profile.stackSlotStride));
-      }
-      if (result.profile.vpcSlot.has_value()) {
-        profObj.set("vpc", xdec::json::Value(xdec::analysis::formatCanonicalSlot(
-                               *dispatcherFn, *result.profile.vpcSlot)));
-      }
-      if (result.profile.primaryRegFileBase.has_value()) {
-        profObj.set("regFile",
-                    xdec::json::Value(xdec::analysis::formatCanonicalBase(
-                        *dispatcherFn, *result.profile.primaryRegFileBase)));
-        profObj.set("regScale", xdec::json::Value(result.profile.regSlotScale));
-      }
-      profObj.set("stateVars", xdec::json::Value(static_cast<int64_t>(
-                                   result.profile.stateVarSlots.size())));
-      profObj.set("spills", xdec::json::Value(static_cast<int64_t>(
-                                result.profile.spillSlots.size())));
-      profObj.set("handoffSpills",
-                  xdec::json::Value(static_cast<int64_t>(
-                      result.profile.handoffSpillSlots.size())));
-      if (result.profile.insnWordSlot.has_value()) {
-        profObj.set("insnWord", xdec::json::Value(xdec::analysis::formatCanonicalSlot(
-                                    *dispatcherFn, *result.profile.insnWordSlot)));
-      }
-      if (!result.profile.commonBitfields.empty()) {
-        xdec::json::Value bfa = xdec::json::Value::array({});
-        for (const auto& bf : result.profile.commonBitfields) {
-          xdec::json::Value bfo = xdec::json::Value::object({});
-          bfo.set("shift", xdec::json::Value(static_cast<int64_t>(bf.shift)));
-          bfo.set("mask", xdec::json::Value(std::format("{:#x}", bf.mask)));
-          bfo.set("role", xdec::json::Value(bf.role));
-          bfa.push(std::move(bfo));
-        }
-        profObj.set("bitfields", std::move(bfa));
-      }
-      root.set("profile", std::move(profObj));
-    }
-    xdec::json::Value arr = xdec::json::Value::array({});
-    for (const auto& e : result.entries) {
-      xdec::json::Value obj = xdec::json::Value::object({});
-      obj.set("opcode", xdec::json::Value(static_cast<int64_t>(e.opcode)));
-      obj.set("va", xdec::json::Value(std::format("{:#x}", e.va)));
-      obj.set("kind", xdec::json::Value(std::string(
-                          xdec::analysis::vmHandlerKindName(e.match.kind))));
-      obj.set("confidence",
-              xdec::json::Value(static_cast<int64_t>(e.match.confidence)));
-      if (!e.match.note.empty()) {
-        obj.set("note", xdec::json::Value(e.match.note));
-      }
-      if (e.match.sliceBlocks.size() > 1) {
-        obj.set("sliceBlocks",
-                xdec::json::Value(
-                    static_cast<int64_t>(e.match.sliceBlocks.size())));
-      }
-      if (e.match.aluOp != xdec::il::ExprOp::Const) {
-        obj.set("aluOp", xdec::json::Value(std::string(exprOpStr(e.match.aluOp))));
-      }
-      if (!e.match.bindings.offsets.empty()) {
-        xdec::json::Value offs = xdec::json::Value::object({});
-        for (const auto& [k, v] : e.match.bindings.offsets) {
-          offs.set(k, xdec::json::Value(v));
-        }
-        obj.set("offsets", std::move(offs));
-      }
-      if (!e.match.bindings.consts.empty()) {
-        xdec::json::Value cs = xdec::json::Value::object({});
-        for (const auto& [k, v] : e.match.bindings.consts) {
-          cs.set(k, xdec::json::Value(static_cast<int64_t>(v)));
-        }
-        obj.set("consts", std::move(cs));
-      }
-      if (!e.match.bitfields.empty()) {
-        xdec::json::Value bfa = xdec::json::Value::array({});
-        for (const auto& bf : e.match.bitfields) {
-          xdec::json::Value bfo = xdec::json::Value::object({});
-          bfo.set("shift", xdec::json::Value(static_cast<int64_t>(bf.shift)));
-          bfo.set("mask", xdec::json::Value(std::format("{:#x}", bf.mask)));
-          bfo.set("role", xdec::json::Value(bf.role));
-          bfa.push(std::move(bfo));
-        }
-        obj.set("bitfields", std::move(bfa));
-      }
-      if (!e.match.effects.empty()) {
-        xdec::json::Value efa = xdec::json::Value::array({});
-        for (const auto& ef : e.match.effects) {
-          efa.push(xdec::json::Value(ef));
-        }
-        obj.set("effects", std::move(efa));
-      }
-      arr.push(std::move(obj));
-    }
-    root.set("handlers", std::move(arr));
-    print("{}", root.dump(2));
-  } else {
-    if (dispatcherFn != nullptr) {
-      std::string profLine;
-      if (result.profile.primaryCtxBase.has_value()) {
-        profLine += std::format(
-            " ctx={}", xdec::analysis::formatCanonicalBase(
-                           *dispatcherFn, *result.profile.primaryCtxBase));
-      }
-      if (result.profile.vspSlot.has_value()) {
-        profLine += std::format(
-            " vsp={}(stride={})",
-            xdec::analysis::formatCanonicalSlot(*dispatcherFn,
-                                                *result.profile.vspSlot),
-            result.profile.stackSlotStride);
-      }
-      if (result.profile.vpcSlot.has_value()) {
-        profLine += std::format(
-            " vpc={}", xdec::analysis::formatCanonicalSlot(
-                           *dispatcherFn, *result.profile.vpcSlot));
-      }
-      if (result.profile.primaryRegFileBase.has_value()) {
-        profLine += std::format(
-            " regfile={}(scale={})",
-            xdec::analysis::formatCanonicalBase(
-                *dispatcherFn, *result.profile.primaryRegFileBase),
-            result.profile.regSlotScale);
-      }
-      if (result.profile.insnWordSlot.has_value()) {
-        profLine += std::format(
-            " insn_word={}", xdec::analysis::formatCanonicalSlot(
-                                 *dispatcherFn, *result.profile.insnWordSlot));
-      }
-      if (!result.profile.stateVarSlots.empty() ||
-          !result.profile.spillSlots.empty() ||
-          !result.profile.handoffSpillSlots.empty()) {
-        profLine += std::format(" state_vars={} spills={} handoffs={}",
-                                result.profile.stateVarSlots.size(),
-                                result.profile.spillSlots.size(),
-                                result.profile.handoffSpillSlots.size());
-      }
-      if (!profLine.empty()) {
-        print("vm-profile:{}", profLine);
-      }
-    }
-    print("vm-scan: {} handler(s) scanned, {} recognized, {} overhead, {} unknown",
-          result.entries.size(), result.recognized, result.overhead,
-          result.unknown);
-    for (const auto& e : result.entries) {
-      std::string detail;
-      if (e.match.kind != xdec::analysis::VmHandlerKind::Unknown &&
-          e.match.confidence > 0) {
-        detail += std::format(" conf={}%", e.match.confidence);
-      }
-      if (e.match.sliceBlocks.size() > 1) {
-        detail += std::format(" blocks={}", e.match.sliceBlocks.size());
-      }
-      if (e.match.aluOp != xdec::il::ExprOp::Const) {
-        detail += std::format(" op={}", exprOpStr(e.match.aluOp));
-      }
-      if (!e.match.note.empty()) {
-        detail += std::format(" [{}]", e.match.note);
-      }
-      for (const auto& [k, v] : e.match.bindings.offsets) {
-        detail += std::format(" {}={:#x}", k, v);
-      }
-      for (const auto& [k, v] : e.match.bindings.consts) {
-        detail += std::format(" {}={:#x}", k, v);
-      }
-      if (e.match.effects.size() >= 2) {
-        std::string ef;
-        for (std::size_t k = 0; k < e.match.effects.size() && k < 4; ++k) {
-          if (k > 0) ef += ";";
-          ef += e.match.effects[k];
-        }
-        detail += std::format(" fx={{{}}}", ef);
-      }
-      print("  [{:3}] {:#010x}  {:<18}{}", e.opcode, e.va,
-            xdec::analysis::vmHandlerKindName(e.match.kind), detail);
-    }
-    if (devirtCode.has_value() && devirtOutPath.empty()) {
-      print("\n// --- Devirtualized C ---\n{}", *devirtCode);
-    } else if (devirtCode.has_value() && !devirtOutPath.empty()) {
-      print("vm-devirt: wrote C output to {}", devirtOutPath);
-    }
-  }
-  return 0;
 }
 
 }  // namespace xdec::cli

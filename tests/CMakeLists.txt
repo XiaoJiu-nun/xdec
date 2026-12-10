@@ -73,6 +73,7 @@ add_executable(xdec_tests
   decompile/test_program_analyzer.cpp
   decompile/test_analysis_cache_observer.cpp
   devirt/test_devirt.cpp
+  devirt/test_vpc_unroller.cpp
   emit/test_structure.cpp
   emit/test_structure_dispatch_region.cpp
   emit/test_structure_join_epilogue.cpp
@@ -98,6 +99,7 @@ add_executable(xdec_tests
   emit/test_c_typed_return.cpp
   emit/test_hl_ast.cpp
   exec/test_exec.cpp
+  exec/test_emulator_assist.cpp
   exec/test_insn_semantics.cpp
   binary/test_memory_map.cpp
   binary/test_elf.cpp

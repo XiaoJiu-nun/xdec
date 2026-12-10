@@ -10,6 +10,7 @@ xdec_add_executable(xdec
     cli/cmd_serve.cpp
     cli/cmd_spec.cpp
     cli/cmd_types.cpp
+    cli/cmd_vm.cpp
     cli/common.cpp
     cli/dispatch.cpp
     cli/options.cpp
@@ -19,6 +20,7 @@ xdec_add_executable(xdec
     xdec_spec
     xdec_il
     xdec_binary
+    xdec_exec
     xdec_pass
     xdec_passes
       xdec_decompile
