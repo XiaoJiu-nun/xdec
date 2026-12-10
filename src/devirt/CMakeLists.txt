@@ -5,6 +5,7 @@ xdec_add_library(xdec_devirt
     specializer.cpp
     verifier.cpp
     vm_lifter.cpp
+    vpc_unroller.cpp
   DEPS
     xdec_analysis
     xdec_exec
