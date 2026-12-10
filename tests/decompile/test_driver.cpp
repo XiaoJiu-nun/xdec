@@ -343,4 +343,94 @@ TEST_CASE("a job past its hard deadline stops the driver with a timeout",
   CHECK(result.error().code() == xdec::DiagCode::Timeout);
 }
 
+TEST_CASE("driver concretizes native control flow via GuidedSymExecutor and lifts targets",
+          "[decompile][driver][guided-sym]") {
+  // Real AArch64 instructions whose indirect jump target depends on a
+  // branch-conditional computation spilled to `[sp]` and reloaded at merge:
+  //   0x1000: sub sp, sp, #16
+  //   0x1004: cmp x0, #1
+  //   0x1008: b.hi 0x1040
+  //   0x100c: cbz x0, 0x1020
+  //   0x1010: str x0, [sp]
+  //   0x1014: b 0x1028
+  //   0x1020: add x9, x0, #2
+  //   0x1024: str x9, [sp]
+  //   0x1028: ldr x8, [sp]
+  //   0x102c: adrp x9, #0x2000
+  //   0x1030: ldr x8, [x9, x8, lsl #3]
+  //   0x1034: br x8
+  //   0x1040: add sp, sp, #16 ; ret
+  // Targets 0x5000 (slot 1) and 0x5010 (slot 2) start unlifted; round 1
+  // optimizes to SSA, GuidedSymExecutor solves {0x5000, 0x5010}, and the
+  // driver lifts both target blocks and settles cleanly.
+  FlatMemory memory;
+  memory.putInsn(0x1000, 0xD10043FF);  // sub sp, sp, #16
+  memory.putInsn(0x1004, 0xF100041F);  // cmp x0, #1
+  memory.putInsn(0x1008, 0x540001C8);  // b.hi 0x1040
+  memory.putInsn(0x100c, 0xB40000A0);  // cbz x0, 0x1020
+  memory.putInsn(0x1010, 0xF90003E0);  // str x0, [sp]
+  memory.putInsn(0x1014, 0x14000005);  // b 0x1028
+  memory.putInsn(0x1020, 0x91000809);  // add x9, x0, #2
+  memory.putInsn(0x1024, 0xF90003E9);  // str x9, [sp]
+  memory.putInsn(0x1028, 0xF94003E8);  // ldr x8, [sp]
+  memory.putInsn(0x102c, 0xB0000009);  // adrp x9, #0x2000
+  memory.putInsn(0x1030, 0xF8687928);  // ldr x8, [x9, x8, lsl #3]
+  memory.putInsn(0x1034, 0xD61F0100);  // br x8
+  memory.putInsn(0x1040, 0x910043FF);  // add sp, sp, #16
+  memory.putInsn(0x1044, 0xD65F03C0);  // ret
+
+  memory.putQword(0x2008, 0x5000);
+  memory.putQword(0x2010, 0x5010);
+  memory.putInsn(0x5000, 0x910043FF);  // add sp, sp, #16
+  memory.putInsn(0x5004, 0xD65F03C0);  // ret
+  memory.putInsn(0x5010, 0x910043FF);  // add sp, sp, #16
+  memory.putInsn(0x5014, 0xD65F03C0);  // ret
+
+  xdec::pass::Registry registry;
+  xdec::passes::registerBuiltinPasses(registry);
+
+  xdec::decompile::DriverOptions options;
+  options.pathExplore.enabled = false;
+  SECTION("guided symbolic execution resolves and lifts both targets") {
+    auto result = xdec::decompile::decompile(engine(), memory.reader(), 0x1000, registry, options);
+    const std::string error = result ? std::string{} : result.error().format();
+    INFO(error);
+    REQUIRE(result);
+
+    CHECK(result->report.converged);
+    CHECK(result->report.extraEntries.size() == 2);
+    const il::BlockId blk5000 = result->function->blockAt(0x5000);
+    const il::BlockId blk5010 = result->function->blockAt(0x5010);
+    REQUIRE(blk5000.valid());
+    REQUIRE(blk5010.valid());
+    // Path splitting concretizes the diamond merge into direct `Branch`es,
+    // eliminating the `IndirectBranch` completely.
+    bool saw5000 = false;
+    bool saw5010 = false;
+    for (const il::BlockId bid : result->function->blockHandles()) {
+      const il::Block& blk = result->function->block(bid);
+      if (blk.ops.empty()) continue;
+      const il::Op& term = result->function->op(blk.ops.back());
+      CHECK(term.code != il::OpCode::IndirectBranch);
+      if (term.code == il::OpCode::Branch) {
+        const auto ts = result->function->targets(term);
+        if (ts.size() == 1 && ts[0] == blk5000) saw5000 = true;
+        if (ts.size() == 1 && ts[0] == blk5010) saw5010 = true;
+      }
+    }
+    CHECK(saw5000);
+    CHECK(saw5010);
+  }
+
+  SECTION("disabling guided symbolic execution leaves the targets unlifted") {
+    options.guidedSym.enabled = false;
+    options.sealUnresolvedBranches = true;
+    auto result = xdec::decompile::decompile(engine(), memory.reader(), 0x1000, registry, options);
+    REQUIRE(result);
+    CHECK(result->report.extraEntries.empty());
+    CHECK_FALSE(result->function->blockAt(0x5000).valid());
+    CHECK_FALSE(result->function->blockAt(0x5010).valid());
+  }
+}
+
 }  // namespace

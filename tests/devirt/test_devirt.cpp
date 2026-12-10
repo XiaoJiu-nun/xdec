@@ -13,6 +13,7 @@
 #include "xdec/devirt/memory.h"
 #include "xdec/devirt/specializer.h"
 #include "xdec/devirt/verifier.h"
+#include "xdec/devirt/vm_lifter.h"
 #include "xdec/il/builder.h"
 #include "xdec/passes/algebra_rules.h"
 #include "xdec/passes/builtin.h"
@@ -473,4 +474,154 @@ TEST_CASE("Specializer does not attempt to intern Flags-typed constants",
 
   auto spec = Specializer::run(**raw, SpecializerOptions{});
   REQUIRE(spec.hasValue());
+}
+
+TEST_CASE("VmBytecodeLifter re-lifts bytecode from VmAnalysisResult, passes DiffVerifier, and decompiles to C",
+          "[devirt][vm-lifter]") {
+  // Synthetic Register-VM schema:
+  //   wordBits = 32: [opcode:7..0][dst:11..8][src1:15..12][immOrSrc2:31..16]
+  xdec::analysis::VmAnalysisResult vm;
+  vm.profile.commonBitfields = {
+      {8, 0xf, "dst_reg"},
+      {12, 0xf, "src_reg"},
+      {16, 0xf, "src_reg"},
+  };
+
+  auto addEntry = [&](uint64_t opcode, xdec::analysis::VmHandlerKind kind,
+                      ExprOp alu = ExprOp::Const) {
+    xdec::analysis::VmAnalyzedEntry e;
+    e.opcode = opcode;
+    e.va = 0x5000 + opcode * 0x20;
+    e.match.kind = kind;
+    e.match.aluOp = alu;
+    e.match.confidence = 95;
+    vm.entries.push_back(std::move(e));
+  };
+  addEntry(0, xdec::analysis::VmHandlerKind::RegLoadConst);
+  addEntry(1, xdec::analysis::VmHandlerKind::RegBinOp, ExprOp::Add);
+  addEntry(2, xdec::analysis::VmHandlerKind::RegBinOpImm, ExprOp::Xor);
+  addEntry(3, xdec::analysis::VmHandlerKind::VmRet);
+
+  // Program at 0x8000: return (arg0 + arg1) ^ 0x33
+  // Inferred encoding puts dst@8:0xf, src1@12:0xf, src2@16:0xf, imm@20:0xfff.
+  const auto encInferred = xdec::devirt::VmBytecodeLifter::inferEncoding(vm);
+  REQUIRE(encInferred.wordBytes == 4);
+  REQUIRE(encInferred.immShift == 20);
+  auto encodeReg = [](uint32_t op, uint32_t dst, uint32_t s1, uint32_t s2) {
+    return (op & 0xffU) | ((dst & 0xfU) << 8) | ((s1 & 0xfU) << 12) |
+           ((s2 & 0xfU) << 16);
+  };
+  auto encodeImm = [&](uint32_t op, uint32_t dst, uint32_t s1, uint32_t imm) {
+    return (op & 0xffU) | ((dst & 0xfU) << 8) | ((s1 & 0xfU) << 12) |
+           ((imm & static_cast<uint32_t>(encInferred.immMask))
+            << encInferred.immShift);
+  };
+  std::array<uint32_t, 3> codeWords = {
+      encodeReg(1, 2, 0, 1),
+      encodeImm(2, 0, 2, 0x33),
+      encodeReg(3, 0, 0, 0),
+  };
+  std::vector<uint8_t> bytes(codeWords.size() * 4);
+  std::memcpy(bytes.data(), codeWords.data(), bytes.size());
+
+  LayeredByteReader mem;
+  mem.addOverlay(0x8000, std::move(bytes), true);
+
+  xdec::devirt::VmBytecodeLiftOptions liftOpts;
+  liftOpts.entryVa = 0x8000;
+  liftOpts.functionName = "vm_recovered_add_xor";
+  liftOpts.memory = &mem;
+
+  auto liftRes = xdec::devirt::VmBytecodeLifter::lift(vm, liftOpts);
+  REQUIRE(liftRes.hasValue());
+  REQUIRE(liftRes->instructionsLifted == 3);
+  REQUIRE(liftRes->usedEncoding.wordBytes == 4);
+
+  // Verify bit-exact execution of lifted IL against (arg0 + arg1) ^ 0x33!
+  std::vector<DiffVector> vecs = {
+      DiffVector{{10, 20}, 0, (10ULL + 20ULL) ^ 0x33ULL},
+      DiffVector{{0x1234, 0x4321}, 0, (0x1234ULL + 0x4321ULL) ^ 0x33ULL},
+  };
+  REQUIRE(DiffVerifier::verifyAgainstExpected(*liftRes->function, vecs, &mem,
+                                              &liftRes->abi)
+              .hasValue());
+
+  // Feed directly into decompileFromIL to produce structured C!
+  xdec::pass::Registry reg;
+  xdec::passes::registerBuiltinPasses(reg);
+  DecompileFromILOptions ilOpts;
+  ilOpts.abi = liftRes->abi;
+  ilOpts.layeredMemory = &mem;
+  ilOpts.sealUnresolvedBranches = true;
+  auto decRes = decompileFromIL(std::move(liftRes->function), reg, ilOpts);
+  REQUIRE(decRes.hasValue());
+  CHECK(decRes->cSource.find("0x33") != std::string::npos);
+}
+
+TEST_CASE("specializeVmDispatcherIL eliminates CFF state slot dispatches and advances to Vars",
+          "[devirt][vm-lifter]") {
+  RegisterFile rf;
+  const RegId x0 = rf.add("x0", 64, RegClass::General);
+  const RegId ctx = rf.add("x19", 64, RegClass::General);
+
+  FunctionBuilder b(Arch::Custom64, rf, 0x1000, "cff_slot_vm");
+  const BlockId entry = b.createBlock(0x1000);
+  const BlockId disp = b.createBlock(0x1020);
+  const BlockId s1 = b.createBlock(0x1040);
+  const BlockId s2 = b.createBlock(0x1060);
+
+  // [ctx + 0x10] is OLLVM dispatch state variable:
+  // entry: store [ctx + 0x10] = 1; br disp
+  // disp:  brc (load([ctx + 0x10]) == 1), s1, s2
+  // s1:    x0 = x0 + 7; store [ctx + 0x10] = 2; br disp
+  // s2:    x0 = x0 ^ 1; ret
+  b.setInsertPoint(entry);
+  const ExprId stateAddr = b.add(b.readReg(ctx), b.i64(0x10));
+  b.store(64, stateAddr, b.i64(1));
+  b.branch(disp);
+
+  b.setInsertPoint(disp);
+  b.condBranch(b.cmp(ExprOp::CmpEq, b.load(64, b.add(b.readReg(ctx), b.i64(0x10))),
+                     b.i64(1)),
+               s1, s2);
+
+  b.setInsertPoint(s1);
+  b.writeReg(x0, b.add(b.readReg(x0), b.i64(7)));
+  b.store(64, b.add(b.readReg(ctx), b.i64(0x10)), b.i64(2));
+  b.branch(disp);
+
+  b.setInsertPoint(s2);
+  b.writeReg(x0, b.xor_(b.readReg(x0), b.i64(1)));
+  b.ret();
+
+  auto cfgFn = b.finalize(Maturity::Cfg);
+  REQUIRE(cfgFn.hasValue());
+
+  xdec::analysis::VmContextProfile prof;
+  prof.stateVarSlots.insert(xdec::analysis::CanonicalSlot{
+      xdec::analysis::CanonicalBase{xdec::analysis::CanonicalBaseKind::EntryReg,
+                                    ctx.index(), 0, 0, false},
+      0x10});
+
+  xdec::pass::Registry reg;
+  xdec::passes::registerBuiltinPasses(reg);
+  xdec::devirt::VmSpecializeOptions specOpts;
+  specOpts.profile = &prof;
+  specOpts.targetMaturity = Maturity::Vars;
+
+  auto specRes = xdec::devirt::specializeVmDispatcherIL(**cfgFn, reg, specOpts);
+  const std::string specErr = specRes ? std::string{} : specRes.error().format();
+  INFO(specErr);
+  REQUIRE(specRes.hasValue());
+  REQUIRE((*specRes)->maturity() == Maturity::Vars);
+  // Check CFF CondBranch collapsed completely.
+  std::size_t condBranches = 0;
+  for (const BlockId bid : (*specRes)->blockHandles()) {
+    if (!(*specRes)->block(bid).empty() &&
+        (*specRes)->op((*specRes)->block(bid).terminator()).code ==
+            il::OpCode::CondBranch) {
+      ++condBranches;
+    }
+  }
+  CHECK(condBranches == 0);
 }

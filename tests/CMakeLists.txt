@@ -36,6 +36,7 @@ add_executable(xdec_tests
   analysis/test_execution_coverage.cpp
   analysis/test_expr_reuse.cpp
   analysis/test_guard_cascade.cpp
+  analysis/test_guided_sym_exec.cpp
   analysis/test_il_pattern.cpp
   analysis/test_image_eval.cpp
   analysis/test_image_literals.cpp
@@ -62,6 +63,7 @@ add_executable(xdec_tests
   analysis/test_sym_value.cpp
   analysis/test_typed_variables.cpp
   analysis/test_variables.cpp
+  analysis/test_vm_analysis.cpp
   analysis/test_vtable_call.cpp
   analysis/test_xrefs.cpp
   decompile/test_driver.cpp

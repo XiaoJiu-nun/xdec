@@ -293,3 +293,80 @@ TEST_CASE("classifyVmHandler recognizes StackSwap, StackLoadMem, StackStoreMem, 
     REQUIRE(match.bindings.offsets.at("pc_off") == 0x48);
   }
 }
+
+TEST_CASE("classifyVmHandler handles cast-unwrapped ALU, indexed regfile, and priority scoring",
+          "[analysis][il-pattern]") {
+  il::RegisterFile rf;
+  const il::RegId x0 = rf.add("x0", 64, il::RegClass::General);
+  const il::Type i64 = il::Type::integer(64);
+  const il::Type i32 = il::Type::integer(32);
+
+  SECTION("Cast-unwrapped indexed RegBinOp") {
+    il::Function fn(Arch::AArch64, rf, 0x7000);
+    const il::BlockId entry = fn.createBlock(0x7000);
+    fn.setEntryBlock(entry);
+    const il::ExprId ctx = fn.entryReg(x0);
+    const il::ExprId regsSlot = fn.binary(il::ExprOp::Add, ctx, fn.constant(i64, 0x31b8));
+    const il::ValueId regsBase = fn.appendLoad(entry, 0x7000, i64, regsSlot);
+    const il::ValueId insn = fn.appendLoad(
+        entry, 0x7004, i64, fn.binary(il::ExprOp::Add, ctx, fn.constant(i64, 0x31cc)));
+
+    const il::ExprId idxD = fn.binary(
+        il::ExprOp::Shl, fn.binary(il::ExprOp::And, fn.valueRef(insn), fn.constant(i64, 0xff)),
+        fn.constant(i64, 4));
+    const il::ExprId idx1 = fn.binary(
+        il::ExprOp::Shl,
+        fn.binary(il::ExprOp::And, fn.binary(il::ExprOp::ShrU, fn.valueRef(insn), fn.constant(i64, 8)),
+                  fn.constant(i64, 0xff)),
+        fn.constant(i64, 4));
+    const il::ExprId idx2 = fn.binary(
+        il::ExprOp::Shl,
+        fn.binary(il::ExprOp::And, fn.binary(il::ExprOp::ShrU, fn.valueRef(insn), fn.constant(i64, 16)),
+                  fn.constant(i64, 0xff)),
+        fn.constant(i64, 4));
+
+    const il::ValueId s1 = fn.appendLoad(
+        entry, 0x7008, i64, fn.binary(il::ExprOp::Add, fn.valueRef(regsBase), idx1));
+    const il::ValueId s2 = fn.appendLoad(
+        entry, 0x700c, i64, fn.binary(il::ExprOp::Add, fn.valueRef(regsBase), idx2));
+    const il::ExprId res = fn.cast(
+        il::ExprOp::ZExt, i64,
+        fn.cast(il::ExprOp::Trunc, i32,
+                fn.binary(il::ExprOp::Xor, fn.valueRef(s1), fn.valueRef(s2))));
+    fn.appendStore(entry, 0x7010, i64,
+                   fn.binary(il::ExprOp::Add, fn.valueRef(regsBase), idxD), res);
+    fn.appendReturn(entry, 0x7014);
+
+    const auto m = analysis::classifyVmHandler(fn);
+    REQUIRE(m.kind == analysis::VmHandlerKind::RegBinOp);
+    REQUIRE(m.aluOp == il::ExprOp::Xor);
+    REQUIRE(m.bindings.offsets.at("scale") == 16);
+  }
+
+  SECTION("RegBinOpImm and VmCall priority over RegLoadConst") {
+    il::Function fnImm(Arch::AArch64, rf, 0x7100);
+    const il::BlockId eImm = fnImm.createBlock(0x7100);
+    fnImm.setEntryBlock(eImm);
+    const il::ExprId ctx = fnImm.entryReg(x0);
+    const il::ValueId s = fnImm.appendLoad(
+        eImm, 0x7100, i64, fnImm.binary(il::ExprOp::Add, ctx, fnImm.constant(i64, 0x10)));
+    fnImm.appendStore(eImm, 0x7104, i64,
+                      fnImm.binary(il::ExprOp::Add, ctx, fnImm.constant(i64, 0x20)),
+                      fnImm.binary(il::ExprOp::Add, fnImm.valueRef(s), fnImm.constant(i64, 0x55)));
+    const auto mImm = analysis::classifyVmHandler(fnImm);
+    REQUIRE(mImm.kind == analysis::VmHandlerKind::RegBinOpImm);
+    REQUIRE(mImm.aluOp == il::ExprOp::Add);
+    REQUIRE(mImm.bindings.consts.at("imm") == 0x55);
+
+    il::Function fnCall(Arch::AArch64, rf, 0x7200);
+    const il::BlockId eCall = fnCall.createBlock(0x7200);
+    fnCall.setEntryBlock(eCall);
+    const il::ExprId ctx2 = fnCall.entryReg(x0);
+    fnCall.appendStore(eCall, 0x7200, i64,
+                       fnCall.binary(il::ExprOp::Add, ctx2, fnCall.constant(i64, 0x10)),
+                       fnCall.constant(i64, 1));
+    fnCall.appendCall(eCall, 0x7204, fnCall.constant(i64, 0x9990), {});
+    const auto mCall = analysis::classifyVmHandler(fnCall);
+    REQUIRE(mCall.kind == analysis::VmHandlerKind::VmCall);
+  }
+}
