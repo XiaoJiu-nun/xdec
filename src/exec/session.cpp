@@ -417,6 +417,10 @@ ExecResult ExecSession::runLoop() {
               name == "aarch64.ic.iallu" || name == "aarch64.ic.ivau") {
             return true;
           }
+          if (name == "aarch64.tls.base" && options_.tlsBase != 0) {
+            result = ConcreteValue{options_.tlsBase, 0};
+            return true;
+          }
           if (name == "aarch64.store_exclusive_status") {
             // No contending observer in this interpreter: exclusive stores
             // always succeed (status 0).

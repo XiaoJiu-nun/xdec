@@ -85,6 +85,9 @@ struct ExecOptions {
   // A client-supplied code-domain boundary. Taken branches for which this
   // returns true are treated as tail calls into an external environment.
   std::function<bool(uint64_t from, uint64_t target)> externalBranch;
+  // Optional synthetic TLS base address returned for `aarch64.tls.base`
+  // (`mrs Xt, tpidr_el0`). Zero preserves the default external-boundary stop.
+  uint64_t tlsBase = 0;
 };
 
 struct ExecResult {

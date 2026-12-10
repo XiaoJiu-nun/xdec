@@ -155,6 +155,17 @@ struct ImageContents {
   std::unique_ptr<FormatMetadata> formatMetadata;
 };
 
+/// Runtime byte overlay applied on top of file bytes and static relocations
+/// (e.g. produced by emulating an init/decryption routine before analysis).
+struct MemoryOverlayPatch {
+  uint64_t va = 0;
+  std::vector<std::byte> bytes;
+  /// When true, ranges wholly covered by this patch are treated as immutable
+  /// by `BinaryImage::isImmutable()` so downstream constant folding can fold
+  /// decrypted strings and jump tables that live in writable `.data`/`.bss`.
+  bool markImmutable = true;
+};
+
 class BinaryImage {
  public:
   explicit BinaryImage(ImageContents contents);
@@ -233,6 +244,15 @@ class BinaryImage {
   /// observation of memory.
   [[nodiscard]] bool isImmutable(uint64_t va, uint64_t size) const noexcept;
 
+  /// Applies runtime byte overlays before analysis starts. Must be called
+  /// during single-threaded image setup; subsequent reads remain lock-free.
+  void applyOverlayPatches(std::span<const MemoryOverlayPatch> patches);
+
+  [[nodiscard]] std::span<const MemoryOverlayPatch> overlayPatches()
+      const noexcept {
+    return overlayPatches_;
+  }
+
   // -- reads ---------------------------------------------------------------
 
   /// Runtime view: file bytes, zero-filled BSS, relocated pointers applied.
@@ -266,6 +286,8 @@ class BinaryImage {
   uint64_t highestRelocationEndVa_ = 0;
   /// Widest relocation; bounds the backward walk when overlaying relocations.
   uint64_t maxRelocationWidth_ = 0;
+  /// Sorted, non-overlapping runtime overlay patches.
+  std::vector<MemoryOverlayPatch> overlayPatches_;
 };
 
 /// Sniffs the format from the file's magic bytes and dispatches to a loader.

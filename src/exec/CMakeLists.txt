@@ -1,11 +1,14 @@
 xdec_add_library(xdec_exec
   SOURCES
+    emulator.cpp
     exec_ir.cpp
+    image_emu.cpp
     insn_semantics.cpp
     memory.cpp
     session.cpp
     state.cpp
     trace.cpp
+    vm_emu_probe.cpp
   DEPS
     xdec_binary
     xdec_il

@@ -323,11 +323,31 @@ bool BinaryImage::isImmutable(uint64_t va, uint64_t size) const noexcept {
   if (size == 0 || va + size < va) {
     return false;
   }
+  const uint64_t end = va + size;
+  // If an explicit immutable overlay covers the entire requested range (e.g.
+  // decrypted constants or jump tables produced by init-time emulation),
+  // honour that even when the underlying ELF section is writable (.data/.bss).
+  if (!overlayPatches_.empty()) {
+    uint64_t covered = va;
+    auto it = std::lower_bound(
+        overlayPatches_.begin(), overlayPatches_.end(), va,
+        [](const MemoryOverlayPatch& p, uint64_t addr) {
+          return p.va + p.bytes.size() <= addr;
+        });
+    for (; it != overlayPatches_.end() && covered < end; ++it) {
+      if (it->va > covered) break;
+      if (!it->markImmutable) break;
+      const uint64_t patchEnd = it->va + it->bytes.size();
+      if (patchEnd > covered) covered = patchEnd;
+    }
+    if (covered >= end) {
+      return true;
+    }
+  }
   // Region by region rather than byte by byte, but every byte still has to be
   // accounted for: a range may legitimately span two adjacent regions, and one
   // of them being read-only says nothing about the other.
   uint64_t at = va;
-  const uint64_t end = va + size;
   while (at < end) {
     const MemoryRegion* region = contents_.memory.regionAt(at);
     if (region == nullptr || hasPermission(region->permissions, MemoryPermissions::Write)) {
@@ -363,6 +383,66 @@ bool BinaryImage::isImmutable(uint64_t va, uint64_t size) const noexcept {
   return true;
 }
 
+void BinaryImage::applyOverlayPatches(
+    std::span<const MemoryOverlayPatch> patches) {
+  for (const MemoryOverlayPatch& incoming : patches) {
+    if (incoming.bytes.empty()) continue;
+    const uint64_t inStart = incoming.va;
+    const uint64_t inEnd = inStart + incoming.bytes.size();
+    if (inEnd < inStart) continue;
+
+    // Remove/split any existing overlay intervals overlapped by [inStart, inEnd)
+    // so newer patches win cleanly and the vector stays sorted and disjoint.
+    std::vector<MemoryOverlayPatch> next;
+    next.reserve(overlayPatches_.size() + 2);
+    bool inserted = false;
+    for (MemoryOverlayPatch& existing : overlayPatches_) {
+      const uint64_t exStart = existing.va;
+      const uint64_t exEnd = exStart + existing.bytes.size();
+      if (exEnd <= inStart) {
+        next.push_back(std::move(existing));
+        continue;
+      }
+      if (exStart >= inEnd) {
+        if (!inserted) {
+          next.push_back(incoming);
+          inserted = true;
+        }
+        next.push_back(std::move(existing));
+        continue;
+      }
+      // Left non-overlapping remainder of existing patch.
+      if (exStart < inStart) {
+        MemoryOverlayPatch left;
+        left.va = exStart;
+        left.markImmutable = existing.markImmutable;
+        left.bytes.assign(existing.bytes.begin(),
+                          existing.bytes.begin() +
+                              static_cast<std::ptrdiff_t>(inStart - exStart));
+        next.push_back(std::move(left));
+      }
+      if (!inserted) {
+        next.push_back(incoming);
+        inserted = true;
+      }
+      // Right non-overlapping remainder of existing patch.
+      if (exEnd > inEnd) {
+        MemoryOverlayPatch right;
+        right.va = inEnd;
+        right.markImmutable = existing.markImmutable;
+        right.bytes.assign(existing.bytes.begin() +
+                               static_cast<std::ptrdiff_t>(inEnd - exStart),
+                           existing.bytes.end());
+        next.push_back(std::move(right));
+      }
+    }
+    if (!inserted) {
+      next.push_back(incoming);
+    }
+    overlayPatches_ = std::move(next);
+  }
+}
+
 Result<void> BinaryImage::read(uint64_t va, std::span<std::byte> out) const {
   XDEC_TRY_VOID(contents_.memory.read(va, out));
 
@@ -373,43 +453,63 @@ Result<void> BinaryImage::read(uint64_t va, std::span<std::byte> out) const {
     return ok();
   }
   const uint64_t size = out.size();
-  if (va >= highestRelocationEndVa_ || va + size <= lowestRelocationVa_) {
-    return ok();
+  if (!relocationsByAddress_.empty() && va < highestRelocationEndVa_ &&
+      va + size > lowestRelocationVa_) {
+    const uint64_t searchStart = va >= maxRelocationWidth_ ? va - maxRelocationWidth_ : 0;
+    auto it = std::lower_bound(relocationsByAddress_.begin(), relocationsByAddress_.end(), searchStart,
+                               [this](uint32_t index, uint64_t address) {
+                                 return contents_.relocations[index].va < address;
+                               });
+    for (; it != relocationsByAddress_.end(); ++it) {
+      const Relocation& relocation = contents_.relocations[*it];
+      if (relocation.va >= va + size) {
+        break;
+      }
+      if (!relocation.hasValue || relocation.width == 0) {
+        continue;
+      }
+      const uint64_t relocationEnd = relocation.va + relocation.width;
+      if (relocationEnd <= va) {
+        continue;
+      }
+
+      // Splice the overlapping part of the relocated value into the output.
+      std::byte encoded[8] = {};
+      const unsigned width = std::min<unsigned>(relocation.width, 8);
+      for (unsigned index = 0; index < width; ++index) {
+        const unsigned shift = contents_.endian == Endian::Little ? index * 8 : (width - 1 - index) * 8;
+        encoded[index] = static_cast<std::byte>((relocation.value >> shift) & 0xFF);
+      }
+
+      const uint64_t copyStart = std::max(va, relocation.va);
+      const uint64_t copyEnd = std::min(va + size, relocationEnd);
+      if (copyStart >= copyEnd) {
+        continue;
+      }
+      std::memcpy(out.data() + (copyStart - va), encoded + (copyStart - relocation.va),
+                  static_cast<std::size_t>(copyEnd - copyStart));
+    }
   }
 
-  const uint64_t searchStart = va >= maxRelocationWidth_ ? va - maxRelocationWidth_ : 0;
-  auto it = std::lower_bound(relocationsByAddress_.begin(), relocationsByAddress_.end(), searchStart,
-                             [this](uint32_t index, uint64_t address) {
-                               return contents_.relocations[index].va < address;
-                             });
-  for (; it != relocationsByAddress_.end(); ++it) {
-    const Relocation& relocation = contents_.relocations[*it];
-    if (relocation.va >= va + size) {
-      break;
+  // Apply runtime overlay patches on top of file bytes and static relocations.
+  if (!overlayPatches_.empty()) {
+    const uint64_t end = va + size;
+    auto it = std::lower_bound(
+        overlayPatches_.begin(), overlayPatches_.end(), va,
+        [](const MemoryOverlayPatch& p, uint64_t addr) {
+          return p.va + p.bytes.size() <= addr;
+        });
+    for (; it != overlayPatches_.end(); ++it) {
+      if (it->va >= end) break;
+      const uint64_t patchEnd = it->va + it->bytes.size();
+      const uint64_t copyStart = std::max(va, it->va);
+      const uint64_t copyEnd = std::min(end, patchEnd);
+      if (copyStart < copyEnd) {
+        std::memcpy(out.data() + (copyStart - va),
+                    it->bytes.data() + (copyStart - it->va),
+                    static_cast<std::size_t>(copyEnd - copyStart));
+      }
     }
-    if (!relocation.hasValue || relocation.width == 0) {
-      continue;
-    }
-    const uint64_t relocationEnd = relocation.va + relocation.width;
-    if (relocationEnd <= va) {
-      continue;
-    }
-
-    // Splice the overlapping part of the relocated value into the output.
-    std::byte encoded[8] = {};
-    const unsigned width = std::min<unsigned>(relocation.width, 8);
-    for (unsigned index = 0; index < width; ++index) {
-      const unsigned shift = contents_.endian == Endian::Little ? index * 8 : (width - 1 - index) * 8;
-      encoded[index] = static_cast<std::byte>((relocation.value >> shift) & 0xFF);
-    }
-
-    const uint64_t copyStart = std::max(va, relocation.va);
-    const uint64_t copyEnd = std::min(va + size, relocationEnd);
-    if (copyStart >= copyEnd) {
-      continue;
-    }
-    std::memcpy(out.data() + (copyStart - va), encoded + (copyStart - relocation.va),
-                static_cast<std::size_t>(copyEnd - copyStart));
   }
 
   return ok();
