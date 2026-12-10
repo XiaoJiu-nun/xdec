@@ -71,7 +71,26 @@ bool simplifyTrivialPhis(il::Function& function) {
       }
     }
   }
-  return applySubstAndRemoveOps(function, subst, dead);
+  if (dead.empty()) {
+    return false;
+  }
+  // Break pure Phi cycles inside dead/unreachable loops (e.g. a=phi(b),
+  // b=phi(a)) by rewriting any cycle back to `undef` so removing every op in
+  // `dead` cannot leave another op reading a deleted cyclic Phi.
+  ValueSubst deadToUndef;
+  for (const auto& [bid, oid] : dead) {
+    (void)bid;
+    const il::Op& op = function.op(oid);
+    deadToUndef.set(op.result, function.undefined(op.type));
+  }
+  TransitiveSubst cleanSubst;
+  for (const auto& [bid, oid] : dead) {
+    (void)bid;
+    const il::Op& op = function.op(oid);
+    const il::ExprId resolved = subst.apply(function, function.valueRef(op.result));
+    cleanSubst.set(op.result, deadToUndef.apply(function, resolved));
+  }
+  return applySubstAndRemoveOps(function, cleanSubst, dead);
 }
 
 }  // namespace xdec::passes

@@ -113,6 +113,11 @@ class Manager {
     pathExplore_ = options;
   }
 
+  /// See Context::setGuidedSymOptions. Must outlive the pipeline.
+  void setGuidedSymOptions(const analysis::GuidedSymOptions* options) noexcept {
+    guidedSym_ = options;
+  }
+
   /// See Context::setAbi. Must outlive the pipeline.
   void setAbi(const analysis::AbiSpec* abi) noexcept { abi_ = abi; }
 
@@ -160,6 +165,7 @@ class Manager {
   const analysis::EntryRegFacts* entryRegs_ = nullptr;
   const analysis::CallSiteFacts* callSiteFacts_ = nullptr;
   const analysis::PathExploreOptions* pathExplore_ = nullptr;
+  const analysis::GuidedSymOptions* guidedSym_ = nullptr;
   const analysis::AbiSpec* abi_ = nullptr;
   const devirt::MemoryRegionMap* regions_ = nullptr;
 };

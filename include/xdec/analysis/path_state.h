@@ -19,8 +19,11 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "xdec/analysis/sym_value.h"
 #include "xdec/il/function.h"
@@ -53,6 +56,11 @@ class PathState {
   /// where this differs -- Value and Load -- are documented on evalValue and
   /// loadFrom below.
   [[nodiscard]] SymValueSet eval(il::ExprId id);
+
+  /// Evaluates `id`, splitting across up to 2 undetermined 1-bit `Select`
+  /// conditions so correlated `Select` arms (e.g. pointer-slot + offset) do
+  /// not merge into impossible cross-arm Cartesian candidates.
+  [[nodiscard]] SymValueSet evalCorrelated(il::ExprId id, il::BlockId currentBlock);
 
   /// Binds `id` (a Phi's result) to the value flowing in along the one edge
   /// this path actually took, called once per Phi as PathInterpreter walks a
@@ -113,6 +121,26 @@ class PathState {
   std::unordered_map<uint32_t, SymValueSet> exprMemo_;
   std::unordered_map<uint64_t, PathStoreRecord> localStore_;
   std::unordered_map<uint32_t, unsigned> blockVisits_;
+
+  struct OverrideEnv {
+    std::unordered_map<uint32_t, SymValueSet> memo;
+    std::unordered_set<uint32_t> reloadableLoads;
+  };
+  OverrideEnv* overrideEnv_ = nullptr;
 };
+
+struct SelectCondGroup {
+  il::ExprId primary;
+  std::vector<il::ExprId> same;
+  std::vector<il::ExprId> inverted;
+};
+
+/// Collects up to 2 correlated 1-bit `Select` condition groups reachable from
+/// `root` (descending through Loads accepted by `followLoad`), grouping
+/// equivalent same-block unmodified loads and opposite-polarity comparisons
+/// (`CmpEq` vs `CmpNe`) together.
+[[nodiscard]] std::vector<SelectCondGroup> collectSelectCondGroups(
+    const il::Function& function, il::ExprId root,
+    const std::function<bool(il::ValueId)>& followLoad, std::size_t maxGroups = 2);
 
 }  // namespace xdec::analysis

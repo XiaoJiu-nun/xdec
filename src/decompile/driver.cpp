@@ -71,6 +71,7 @@ void configure(pass::Manager& manager, const ByteReader& reader,
   manager.setEntryRegFacts(options.entryRegs);
   manager.setCallSiteFacts(options.callSiteFacts);
   manager.setPathExploreOptions(&options.pathExplore);
+  manager.setGuidedSymOptions(&options.guidedSym);
   // Inert below Resolved, which is as far as every round but the last goes, so
   // it belongs here with the rest rather than only on the finishing Manager.
   manager.setSealUnresolvedBranches(options.sealUnresolvedBranches);
@@ -205,6 +206,7 @@ struct Probe {
     context.setEntryRegFacts(options.entryRegs);
     context.setCallSiteFacts(options.callSiteFacts);
     context.setPathExploreOptions(&options.pathExplore);
+    context.setGuidedSymOptions(&options.guidedSym);
     context.setDiscoverySink([this, &options](const pass::Discovery& found) {
       std::vector<uint64_t> filteredTargets = found.targets;
       std::vector<uint64_t> filteredMissing = found.missing;
@@ -266,29 +268,32 @@ struct Probe {
       XDEC_TRY_VOID(runFoldBurst());
     }
     if (foldedAny) {
+      std::map<uint64_t, std::vector<uint64_t>> keptByTermVa;
       for (const il::BlockId bid : function.blockHandles()) {
         const il::Block& blk = function.block(bid);
         if (blk.ops.empty()) {
           continue;
         }
         const il::Op& term = function.op(blk.ops.back());
-        const auto preIt = preFold.find(term.va);
-        if (preIt == preFold.end()) {
+        if (!preFold.contains(term.va)) {
           continue;
         }
         if (term.code == il::OpCode::Branch || term.code == il::OpCode::CondBranch ||
             term.code == il::OpCode::IndirectBranch) {
-          std::vector<uint64_t> kept;
+          std::vector<uint64_t>& kept = keptByTermVa[term.va];
           for (const il::BlockId t : function.targets(term)) {
             const uint64_t va = function.block(t).va;
             if (std::find(kept.begin(), kept.end(), va) == kept.end()) {
               kept.push_back(va);
             }
           }
-          if (!kept.empty() && kept.size() < preIt->second.size()) {
-            tightened[term.va] = kept;
-            pending[term.va] = std::move(kept);
-          }
+        }
+      }
+      for (auto& [termVa, kept] : keptByTermVa) {
+        const auto preIt = preFold.find(termVa);
+        if (preIt != preFold.end() && !kept.empty() && kept.size() < preIt->second.size()) {
+          tightened[termVa] = kept;
+          pending[termVa] = std::move(kept);
         }
       }
     }
@@ -608,6 +613,15 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
   // re-lifts from all of them.
   std::vector<uint64_t> entries{entry};
   std::set<uint64_t> known{entry};
+  for (const uint64_t seedVa : options.seedEntries) {
+    if (options.memory.executable && !options.memory.isExecutable(seedVa)) {
+      continue;
+    }
+    if (known.insert(seedVa).second) {
+      entries.push_back(seedVa);
+      report.extraEntries.push_back(seedVa);
+    }
+  }
   // What the rounds proved about the branches leading to them.
   Resolutions resolved;
   std::size_t resolvedEdges = 0;
@@ -840,6 +854,7 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
           foldCtx.setEntryRegFacts(options.entryRegs);
           foldCtx.setCallSiteFacts(options.callSiteFacts);
           foldCtx.setPathExploreOptions(&options.pathExplore);
+          foldCtx.setGuidedSymOptions(&options.guidedSym);
           auto foldPass = passes::makeFoldResolvedBranchPass();
           for (unsigned iter = 0; iter < 32; ++iter) {
             XDEC_TRY(const bool step, foldPass->run(foldCtx));

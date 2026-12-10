@@ -71,6 +71,7 @@
 #include <string_view>
 #include <vector>
 
+#include "xdec/analysis/guided_sym_exec.h"
 #include "xdec/analysis/path_explorer.h"
 #include "xdec/il/function.h"
 #include "xdec/il/maturity.h"
@@ -223,6 +224,9 @@ struct DriverOptions {
   /// the same "on and inexpensive when it finds nothing to do" posture the
   /// rest of this pipeline's optional facts take.
   analysis::PathExploreOptions pathExplore;
+  /// Target-guided symbolic execution fallback options when earlier candidate
+  /// sources cannot resolve an indirect branch -- see analysis/guided_sym_exec.h.
+  analysis::GuidedSymOptions guidedSym;
   /// Dynamic function coverage loaded from a tracedb engine. When present,
   /// lifting follows only instructions and successors observed in the selected
   /// invocation(s); static discovery rounds are bypassed.
@@ -232,6 +236,9 @@ struct DriverOptions {
   /// outlined compare-and-select dispatch gadgets) that dominate an unresolved
   /// branch are lifted once and beta-reduced inline before SSA simplification.
   bool inlineLeafHelpers = true;
+  /// Optional pre-seeded intra-function entry addresses (e.g. from an
+  /// intra-function handler jump table) lifted alongside `entry` on round 1.
+  std::vector<uint64_t> seedEntries;
 };
 
 /// Why the discovery loop ended. Every value but the last two still produced a

@@ -1,9 +1,11 @@
 // PathState (see the header).
 #include "xdec/analysis/path_state.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <functional>
+#include <unordered_set>
 
 #include "xdec/analysis/entry_reg.h"
 #include "xdec/support/bits.h"
@@ -89,7 +91,8 @@ void PathState::recordStore(il::ExprId address, il::Type type, il::ExprId value)
 }
 
 SymValueSet PathState::eval(il::ExprId id) {
-  if (const auto found = exprMemo_.find(id.index()); found != exprMemo_.end()) {
+  auto& activeMemo = overrideEnv_ != nullptr ? overrideEnv_->memo : exprMemo_;
+  if (const auto found = activeMemo.find(id.index()); found != activeMemo.end()) {
     return found->second;
   }
   const il::Expr& expr = function_->expr(id);
@@ -124,13 +127,23 @@ SymValueSet PathState::eval(il::ExprId id) {
       break;
     }
   }
-  exprMemo_.emplace(id.index(), result);
+  activeMemo.emplace(id.index(), result);
   return result;
 }
 
 SymValueSet PathState::evalValue(il::ValueId id) {
   if (!function_->hasValue(id)) {
     return SymValueSet::top();
+  }
+  if (overrideEnv_ != nullptr && overrideEnv_->reloadableLoads.contains(id.index())) {
+    const il::OpId defId = function_->value(id).definition;
+    if (function_->hasOp(defId)) {
+      const il::Op& def = function_->op(defId);
+      const auto ops = function_->operands(def);
+      if (def.code == il::OpCode::Load && !ops.empty()) {
+        return loadFrom(eval(ops[0]), def.type);
+      }
+    }
   }
   // Bound by bindPhi/bindLoad as PathInterpreter walked the op that defines
   // it, in program order along this exact path. SSA dominance guarantees the
@@ -299,6 +312,229 @@ SymValueSet PathState::evalCast(const il::Expr& expr) {
     default:
       return SymValueSet::top();
   }
+}
+
+namespace {
+
+[[nodiscard]] bool areEquivalentOperands(const il::Function& function, il::ExprId a, il::ExprId b,
+                                         unsigned depth = 0) {
+  if (a == b) {
+    return true;
+  }
+  if (depth > 8 || !a.valid() || !b.valid() || !function.hasExpr(a) || !function.hasExpr(b)) {
+    return false;
+  }
+  const il::Expr& ea = function.expr(a);
+  const il::Expr& eb = function.expr(b);
+  if (ea.op == eb.op && ea.type == eb.type &&
+      (ea.op == il::ExprOp::ZExt || ea.op == il::ExprOp::SExt || ea.op == il::ExprOp::Trunc) &&
+      ea.operandCount == 1 && eb.operandCount == 1) {
+    return areEquivalentOperands(function, ea.operands[0], eb.operands[0], depth + 1);
+  }
+  if (ea.op == il::ExprOp::Value && eb.op == il::ExprOp::Value) {
+    const il::ValueId va{static_cast<uint32_t>(ea.immediate)};
+    const il::ValueId vb{static_cast<uint32_t>(eb.immediate)};
+    if (!function.hasValue(va) || !function.hasValue(vb)) {
+      return false;
+    }
+    const il::OpId defA = function.value(va).definition;
+    const il::OpId defB = function.value(vb).definition;
+    if (!function.hasOp(defA) || !function.hasOp(defB)) {
+      return false;
+    }
+    const il::Op& opA = function.op(defA);
+    const il::Op& opB = function.op(defB);
+    if (opA.code != il::OpCode::Load || opB.code != il::OpCode::Load || opA.type != opB.type) {
+      return false;
+    }
+    const auto opsA = function.operands(opA);
+    const auto opsB = function.operands(opB);
+    if (opsA.empty() || opsB.empty() || opsA[0] != opsB[0]) {
+      return false;
+    }
+    // Sound intra-block check: both Loads must live in the same block with no
+    // intervening Store or Call between them.
+    for (const il::BlockId bid : function.blockHandles()) {
+      bool inside = false;
+      for (const il::OpId oid : function.block(bid).ops) {
+        if (oid == defA || oid == defB) {
+          if (inside) {
+            return true;
+          }
+          inside = true;
+          continue;
+        }
+        if (inside) {
+          const il::OpCode code = function.op(oid).code;
+          if (code == il::OpCode::Store || code == il::OpCode::Call) {
+            return false;
+          }
+        }
+      }
+      if (inside) {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool isEquivalentCmpPair(const il::Function& function, il::ExprId a, il::ExprId b) {
+  const il::Expr& ea = function.expr(a);
+  const il::Expr& eb = function.expr(b);
+  if (ea.op != eb.op || ea.operandCount != 2 || eb.operandCount != 2 ||
+      il::info(ea.op).category != il::ExprCategory::IntCompare) {
+    return false;
+  }
+  if (areEquivalentOperands(function, ea.operands[0], eb.operands[0]) &&
+      areEquivalentOperands(function, ea.operands[1], eb.operands[1])) {
+    return true;
+  }
+  if ((ea.op == il::ExprOp::CmpEq || ea.op == il::ExprOp::CmpNe) &&
+      areEquivalentOperands(function, ea.operands[0], eb.operands[1]) &&
+      areEquivalentOperands(function, ea.operands[1], eb.operands[0])) {
+    return true;
+  }
+  return false;
+}
+
+[[nodiscard]] bool isNegatedCmpPair(const il::Function& function, il::ExprId a, il::ExprId b) {
+  const il::Expr& ea = function.expr(a);
+  const il::Expr& eb = function.expr(b);
+  const bool opposite = (ea.op == il::ExprOp::CmpEq && eb.op == il::ExprOp::CmpNe) ||
+                        (ea.op == il::ExprOp::CmpNe && eb.op == il::ExprOp::CmpEq);
+  if (!opposite || ea.operandCount != 2 || eb.operandCount != 2) {
+    return false;
+  }
+  return (areEquivalentOperands(function, ea.operands[0], eb.operands[0]) &&
+          areEquivalentOperands(function, ea.operands[1], eb.operands[1])) ||
+         (areEquivalentOperands(function, ea.operands[0], eb.operands[1]) &&
+          areEquivalentOperands(function, ea.operands[1], eb.operands[0]));
+}
+
+}  // namespace
+
+std::vector<SelectCondGroup> collectSelectCondGroups(
+    const il::Function& function, il::ExprId root,
+    const std::function<bool(il::ValueId)>& followLoad, std::size_t maxGroups) {
+  std::vector<il::ExprId> allConds;
+  std::unordered_set<uint32_t> seenExprs;
+  std::unordered_set<uint32_t> seenVals;
+  std::function<void(il::ExprId, unsigned)> walk = [&](il::ExprId cur, unsigned depth) {
+    if (depth > 24 || !cur.valid() || !function.hasExpr(cur) ||
+        !seenExprs.insert(cur.index()).second || allConds.size() >= 8) {
+      return;
+    }
+    const il::Expr& e = function.expr(cur);
+    if (e.op == il::ExprOp::Select && e.operandCount == 3 &&
+        function.hasExpr(e.operands[0]) && function.expr(e.operands[0]).type.bits() == 1) {
+      if (std::find(allConds.begin(), allConds.end(), e.operands[0]) == allConds.end()) {
+        allConds.push_back(e.operands[0]);
+      }
+    }
+    if (e.op == il::ExprOp::Value) {
+      const il::ValueId vid{static_cast<uint32_t>(e.immediate)};
+      if (function.hasValue(vid) && (!followLoad || followLoad(vid)) &&
+          seenVals.insert(vid.index()).second) {
+        const il::OpId defId = function.value(vid).definition;
+        if (function.hasOp(defId) && function.op(defId).code == il::OpCode::Load) {
+          for (const il::ExprId opExpr : function.operands(function.op(defId))) {
+            walk(opExpr, depth + 1);
+          }
+        }
+      }
+      return;
+    }
+    for (uint32_t i = 0; i < e.operandCount; ++i) {
+      walk(e.operands[i], depth + 1);
+    }
+  };
+  walk(root, 0);
+
+  std::vector<SelectCondGroup> groups;
+  for (const il::ExprId cond : allConds) {
+    bool merged = false;
+    for (SelectCondGroup& grp : groups) {
+      if (isEquivalentCmpPair(function, grp.primary, cond)) {
+        grp.same.push_back(cond);
+        merged = true;
+        break;
+      }
+      if (isNegatedCmpPair(function, grp.primary, cond)) {
+        grp.inverted.push_back(cond);
+        merged = true;
+        break;
+      }
+    }
+    if (!merged && groups.size() < maxGroups) {
+      groups.push_back(SelectCondGroup{cond, {}, {}});
+    }
+  }
+  return groups;
+}
+
+SymValueSet PathState::evalCorrelated(il::ExprId id, il::BlockId currentBlock) {
+  if (!id.valid() || !function_->hasExpr(id)) {
+    return SymValueSet::top();
+  }
+  std::unordered_set<uint32_t> reloadableLoads;
+  if (currentBlock.valid() && function_->hasBlock(currentBlock)) {
+    const auto& ops = function_->block(currentBlock).ops;
+    bool storeSeenAfter = false;
+    for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
+      const il::Op& op = function_->op(*it);
+      if (op.code == il::OpCode::Store || op.code == il::OpCode::Call) {
+        storeSeenAfter = true;
+      } else if (!storeSeenAfter && op.code == il::OpCode::Load && op.definesValue()) {
+        reloadableLoads.insert(op.result.index());
+      }
+    }
+  }
+
+  const auto rawGroups = collectSelectCondGroups(
+      *function_, id,
+      [&](il::ValueId vid) { return reloadableLoads.contains(vid.index()); }, 8);
+  std::vector<SelectCondGroup> activeGroups;
+  for (const SelectCondGroup& grp : rawGroups) {
+    const SymValueSet curVal = eval(grp.primary);
+    if (curVal.isTop() || curVal.values().size() > 1) {
+      activeGroups.push_back(grp);
+      if (activeGroups.size() >= 2) {
+        break;
+      }
+    }
+  }
+  if (activeGroups.empty()) {
+    return eval(id);
+  }
+
+  SymValueSet combined = SymValueSet::empty();
+  const std::size_t combos = std::size_t{1} << activeGroups.size();
+  for (std::size_t mask = 0; mask < combos; ++mask) {
+    OverrideEnv env;
+    env.reloadableLoads = reloadableLoads;
+    for (std::size_t bitIdx = 0; bitIdx < activeGroups.size(); ++bitIdx) {
+      const uint64_t bit = (mask >> bitIdx) & 1ULL;
+      env.memo[activeGroups[bitIdx].primary.index()] = SymValueSet::one(bit);
+      for (const il::ExprId eq : activeGroups[bitIdx].same) {
+        env.memo[eq.index()] = SymValueSet::one(bit);
+      }
+      for (const il::ExprId inv : activeGroups[bitIdx].inverted) {
+        env.memo[inv.index()] = SymValueSet::one(1ULL - bit);
+      }
+    }
+    overrideEnv_ = &env;
+    const SymValueSet arm = eval(id);
+    overrideEnv_ = nullptr;
+    if (arm.isTop()) {
+      return SymValueSet::top();
+    }
+    combined.unite(arm);
+    if (combined.isTop()) {
+      return SymValueSet::top();
+    }
+  }
+  return combined;
 }
 
 }  // namespace xdec::analysis

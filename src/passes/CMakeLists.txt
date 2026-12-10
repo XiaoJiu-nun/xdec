@@ -37,6 +37,7 @@ xdec_add_library(xdec_passes
     cfg/cfg_finalize.cpp
     cfg/fold_resolved_branch.cpp
     cfg/indirect_candidates.cpp
+    cfg/path_split.cpp
     cfg/resolve_indirect.cpp
     cfg/trampoline_fold.cpp
 

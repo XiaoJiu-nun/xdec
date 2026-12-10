@@ -40,6 +40,7 @@ namespace xdec::analysis {
 struct AbiSpec;
 class CallSiteFacts;
 class EntryRegFacts;
+struct GuidedSymOptions;
 struct PathExploreOptions;
 }  // namespace xdec::analysis
 
@@ -183,6 +184,16 @@ class Context {
     return pathExplore_;
   }
 
+  /// What resolve-indirect's target-guided symbolic execution fallback
+  /// (analysis::solveIndirectGuided) may spend -- see analysis/guided_sym_exec.h.
+  /// Null means "use GuidedSymOptions{}'s defaults", matching PathExploreOptions.
+  void setGuidedSymOptions(const analysis::GuidedSymOptions* options) noexcept {
+    guidedSym_ = options;
+  }
+  [[nodiscard]] const analysis::GuidedSymOptions* guidedSymOptions() const noexcept {
+    return guidedSym_;
+  }
+
   /// Target or virtual ABI specification (calling-convention registers,
   /// stack pointer, callee/caller-saved sets). Null uses the default
   /// AArch64 convention. Must outlive the pass run.
@@ -250,6 +261,7 @@ class Context {
   const analysis::EntryRegFacts* entryRegs_ = nullptr;
   const analysis::CallSiteFacts* callSiteFacts_ = nullptr;
   const analysis::PathExploreOptions* pathExplore_ = nullptr;
+  const analysis::GuidedSymOptions* guidedSym_ = nullptr;
   const analysis::AbiSpec* abi_ = nullptr;
   const devirt::MemoryRegionMap* regions_ = nullptr;
 };

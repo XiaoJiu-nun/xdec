@@ -218,7 +218,7 @@ void PathExplorer::explore() {
       case PathStop::IndirectBranch: {
         SymValueSet evaluated = SymValueSet::top();
         if (outcome.indirectTarget.valid()) {
-          evaluated = state.eval(outcome.indirectTarget);
+          evaluated = state.evalCorrelated(outcome.indirectTarget, item.block);
           recordIndirectTarget(outcome.va, evaluated);
         }
         if (!outcome.resolvedTargets.empty()) {

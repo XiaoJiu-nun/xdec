@@ -14,10 +14,12 @@
 #include <vector>
 
 #include "xdec/analysis/dominators.h"
+#include "xdec/analysis/guided_sym_exec.h"
 #include "xdec/analysis/image_eval.h"
 #include "xdec/analysis/index_bound.h"
 #include "xdec/analysis/jump_table.h"
 #include "xdec/analysis/path_explorer.h"
+#include "xdec/analysis/path_state.h"
 #include "xdec/analysis/slice_solver.h"
 #include "xdec/binary/cache_pointer.h"
 #include "xdec/il/function.h"
@@ -52,6 +54,327 @@ using namespace cfg_detail;
 XDEC_DEFINE_LOG_CATEGORY(resolveLog, "resolve")
 XDEC_DEFINE_COUNTER(resolveAttempts, "resolve.branches_attempted")
 XDEC_DEFINE_COUNTER(resolveResolved, "resolve.branches_resolved")
+
+class GuidedSymCache {
+ public:
+  GuidedSymCache(const il::Function& function, const ByteReader& image,
+                 const analysis::EntryRegFacts* entryRegs,
+                 const analysis::GuidedSymOptions& options)
+      : function_(&function), image_(&image), entryRegs_(entryRegs), options_(options) {}
+
+  [[nodiscard]] std::span<const uint64_t> targetsFor(il::BlockId blockId,
+                                                   il::ExprId expr = il::ExprId::invalid()) {
+    const auto* res = resultFor(blockId);
+    if (res == nullptr && expr.valid()) {
+      res = refineResultFor(blockId);
+    }
+    return res != nullptr ? std::span<const uint64_t>(res->targets) : std::span<const uint64_t>{};
+  }
+
+  [[nodiscard]] const analysis::GuidedSymResult* resultFor(il::BlockId blockId) {
+    ensureSolved();
+    const auto it = byBlock_.find(blockId.index());
+    if (it == byBlock_.end()) {
+      return nullptr;
+    }
+    return &it->second;
+  }
+
+  [[nodiscard]] const analysis::GuidedSymResult* refineResultFor(il::BlockId blockId) {
+    ensureSolved();
+    if (const auto it = byBlock_.find(blockId.index()); it != byBlock_.end()) {
+      return &it->second;
+    }
+    if (!options_.enabled || attemptedUnresolved_.contains(blockId.index())) {
+      return nullptr;
+    }
+    ensureRefinedSolved();
+    const auto it = refinedByBlock_.find(blockId.index());
+    return it != refinedByBlock_.end() ? &it->second : nullptr;
+  }
+
+ private:
+  void runBatch(bool unresolvedOnly,
+                std::unordered_map<uint32_t, analysis::GuidedSymResult>& dst,
+                std::unordered_set<uint32_t>* recordedAttempts) {
+    std::vector<analysis::GuidedBranchTarget> branches;
+    for (const il::BlockId bid : function_->blockHandles()) {
+      const il::Block& block = function_->block(bid);
+      if (block.ops.empty()) {
+        continue;
+      }
+      const il::Op& term = function_->op(block.ops.back());
+      if (term.code != il::OpCode::IndirectBranch) {
+        continue;
+      }
+      const bool hasTargets = !function_->targets(term).empty();
+      if (unresolvedOnly ? hasTargets : !hasTargets) {
+        continue;
+      }
+      const auto ops = function_->operands(term);
+      if (!ops.empty()) {
+        branches.push_back(analysis::GuidedBranchTarget{bid, ops[0]});
+        if (recordedAttempts != nullptr) {
+          recordedAttempts->insert(bid.index());
+        }
+      }
+    }
+    if (branches.empty()) {
+      return;
+    }
+    XDEC_SPAN(span, "resolve", unresolvedOnly ? "guided-sym" : "guided-sym-refine", "targets",
+              branches.size());
+    const auto results = analysis::solveMultiIndirectGuided(
+        *function_, *image_, entryRegs_, branches, options_);
+    for (std::size_t i = 0; i < branches.size(); ++i) {
+      if (!results[i].targets.empty()) {
+        dst[branches[i].block.index()] = results[i];
+      }
+    }
+  }
+
+  void ensureSolved() {
+    if (solved_) {
+      return;
+    }
+    solved_ = true;
+    if (!options_.enabled) {
+      return;
+    }
+    runBatch(/*unresolvedOnly=*/true, byBlock_, &attemptedUnresolved_);
+  }
+
+  void ensureRefinedSolved() {
+    if (solvedRefined_) {
+      return;
+    }
+    solvedRefined_ = true;
+    if (!options_.enabled) {
+      return;
+    }
+    runBatch(/*unresolvedOnly=*/false, refinedByBlock_, nullptr);
+  }
+
+  const il::Function* function_;
+  const ByteReader* image_;
+  const analysis::EntryRegFacts* entryRegs_;
+  analysis::GuidedSymOptions options_;
+  bool solved_ = false;
+  bool solvedRefined_ = false;
+  std::unordered_set<uint32_t> attemptedUnresolved_;
+  std::unordered_map<uint32_t, analysis::GuidedSymResult> byBlock_;
+  std::unordered_map<uint32_t, analysis::GuidedSymResult> refinedByBlock_;
+};
+
+void appendValidatedTargets(const pass::Context& context, const ByteReader& image,
+                            std::span<const uint64_t> rawTargets,
+                            std::vector<uint64_t>& out);
+
+void intersectWithTargets(std::vector<uint64_t>& candidates,
+                          std::span<const uint64_t> allowed) {
+  if (allowed.empty()) {
+    return;
+  }
+  std::vector<uint64_t> refined;
+  for (const uint64_t va : candidates) {
+    if (std::find(allowed.begin(), allowed.end(), va) != allowed.end()) {
+      refined.push_back(va);
+    }
+  }
+  if (!refined.empty()) {
+    candidates = std::move(refined);
+  }
+}
+
+[[nodiscard]] std::vector<uint64_t> probeCorrelatedSelectCandidates(
+    const pass::Context& context, const ByteReader& image, il::ExprId targetExpr,
+    const analysis::ImageEval::ImmutablePredicate& immutable) {
+  const il::Function& function = context.function();
+  const auto groups = analysis::collectSelectCondGroups(function, targetExpr, {}, 2);
+  if (groups.empty()) {
+    return {};
+  }
+  const bool hasCorrelation = std::any_of(groups.begin(), groups.end(),
+                                          [](const analysis::SelectCondGroup& g) {
+                                            return !g.same.empty() || !g.inverted.empty();
+                                          });
+  if (!hasCorrelation) {
+    return {};
+  }
+  std::vector<uint64_t> unionTargets;
+  const std::size_t combos = std::size_t{1} << groups.size();
+  for (std::size_t mask = 0; mask < combos; ++mask) {
+    analysis::ImageEval probeEval(function, image, context.entryRegFacts(), immutable,
+                                  context.callSiteFacts());
+    for (std::size_t bitIdx = 0; bitIdx < groups.size(); ++bitIdx) {
+      const uint64_t bit = (mask >> bitIdx) & 1ULL;
+      probeEval.setExprOverride(groups[bitIdx].primary, bit);
+      for (const il::ExprId eq : groups[bitIdx].same) {
+        probeEval.setExprOverride(eq, bit);
+      }
+      for (const il::ExprId inv : groups[bitIdx].inverted) {
+        probeEval.setExprOverride(inv, 1ULL - bit);
+      }
+    }
+    const analysis::ValueSet vs = probeEval.eval(targetExpr);
+    if (vs.isTop() || vs.values().empty()) {
+      return {};
+    }
+    const auto armCands = cfg_detail::valueSetCandidates(context, image, probeEval, targetExpr);
+    if (armCands.empty()) {
+      return {};
+    }
+    for (const uint64_t va : armCands) {
+      if (std::find(unionTargets.begin(), unionTargets.end(), va) == unionTargets.end()) {
+        unionTargets.push_back(va);
+      }
+    }
+  }
+  return unionTargets;
+}
+
+void refineCorrelatedSelect(const pass::Context& context, const ByteReader& image,
+                            il::ExprId targetExpr, bool allowWritableReads,
+                            std::vector<uint64_t>& candidates) {
+  if (candidates.size() <= 1) {
+    return;
+  }
+  const il::Function& function = context.function();
+  const auto groups = analysis::collectSelectCondGroups(function, targetExpr, {}, 2);
+  if (groups.empty()) {
+    return;
+  }
+  std::vector<uint64_t> unionTargets;
+  const auto immutable = allowWritableReads ? analysis::ImageEval::ImmutablePredicate{}
+                                            : context.memoryFacts().immutable;
+  const std::size_t combos = std::size_t{1} << groups.size();
+  for (std::size_t mask = 0; mask < combos; ++mask) {
+    analysis::ImageEval probeEval(function, image, context.entryRegFacts(), immutable,
+                                  context.callSiteFacts());
+    for (std::size_t bitIdx = 0; bitIdx < groups.size(); ++bitIdx) {
+      const uint64_t bit = (mask >> bitIdx) & 1ULL;
+      probeEval.setExprOverride(groups[bitIdx].primary, bit);
+      for (const il::ExprId eq : groups[bitIdx].same) {
+        probeEval.setExprOverride(eq, bit);
+      }
+      for (const il::ExprId inv : groups[bitIdx].inverted) {
+        probeEval.setExprOverride(inv, 1ULL - bit);
+      }
+    }
+    const analysis::ValueSet vs = probeEval.eval(targetExpr);
+    if (vs.isTop() || vs.values().empty()) {
+      return;  // Incomplete under forced condition; do not narrow.
+    }
+    const auto armCands = cfg_detail::valueSetCandidates(context, image, probeEval, targetExpr);
+    for (const uint64_t va : armCands) {
+      unionTargets.push_back(va);
+    }
+  }
+  intersectWithTargets(candidates, unionTargets);
+}
+
+void refineCandidatesWithSolvers(const pass::Context& context, const ByteReader& image,
+                                 const analysis::Dominators& dominators,
+                                 GuidedSymCache& guidedCache, il::BlockId blockId,
+                                 il::ExprId targetExpr, std::vector<uint64_t>& candidates,
+                                 bool allowWritableSelectReads = false) {
+  if (candidates.size() <= 1) {
+    return;
+  }
+  const auto solved = analysis::solveIndirectSlice(
+      context.function(), dominators, image, context.entryRegFacts(), blockId, targetExpr);
+  intersectWithTargets(candidates, solved.targets);
+  if (candidates.size() > 1) {
+    if (const auto* gres = guidedCache.refineResultFor(blockId);
+        gres != nullptr && gres->complete && !gres->targets.empty()) {
+      intersectWithTargets(candidates, gres->targets);
+    }
+  }
+  if (candidates.size() > 1) {
+    refineCorrelatedSelect(context, image, targetExpr, allowWritableSelectReads, candidates);
+  }
+}
+
+[[nodiscard]] std::vector<uint64_t> relocatedSlotCandidates(
+    pass::Context& context, const ByteReader& image, analysis::ImageEval& baseEval,
+    const analysis::Dominators& dominators, GuidedSymCache& guidedCache,
+    il::BlockId blockId, il::ExprId targetExpr,
+    const std::function<bool(uint64_t)>& skipsOwnTableRead) {
+  if (!context.memoryFacts().loader) {
+    return {};
+  }
+  const il::Function& function = context.function();
+  std::vector<std::pair<uint64_t, uint64_t>> writtenRanges;
+  for (const il::BlockId bid : function.blockHandles()) {
+    for (const il::OpId oid : function.block(bid).ops) {
+      const il::Op& op = function.op(oid);
+      if (op.code != il::OpCode::Store) {
+        continue;
+      }
+      const auto ops = function.operands(op);
+      if (ops.empty()) {
+        continue;
+      }
+      const uint64_t bytes =
+          op.type.isScalarInteger() ? std::max<uint64_t>(1, op.type.bits() / 8) : 8;
+      const analysis::ValueSet addrVs = baseEval.eval(ops[0]);
+      if (!addrVs.isTop() && addrVs.values().size() <= 4) {
+        for (const uint64_t va : addrVs.values()) {
+          writtenRanges.emplace_back(va, bytes);
+        }
+      }
+    }
+  }
+
+  const auto relocImmutable = [&](uint64_t va, uint64_t size) -> bool {
+    if (context.memoryFacts().isImmutable(va, size)) {
+      return true;
+    }
+    if (size != 4 && size != 8) {
+      return false;
+    }
+    for (const auto& [wVa, wBytes] : writtenRanges) {
+      if (va < wVa + wBytes && wVa < va + size) {
+        return false;
+      }
+    }
+    const LoaderValue lv = context.memoryFacts().loaderValueAt(va);
+    return lv.hasAddress && lv.importName.empty();
+  };
+
+  analysis::ImageEval relocEval(function, image, context.entryRegFacts(), relocImmutable,
+                                context.callSiteFacts());
+  std::vector<uint64_t> candidates =
+      cfg_detail::tableCandidates(context, image, relocEval, dominators, blockId, targetExpr);
+  std::erase_if(candidates, skipsOwnTableRead);
+  if (candidates.empty()) {
+    candidates = cfg_detail::valueSetCandidates(context, image, relocEval, targetExpr);
+    if (candidates.empty()) {
+      candidates = probeCorrelatedSelectCandidates(context, image, targetExpr, relocImmutable);
+    }
+    std::erase_if(candidates, skipsOwnTableRead);
+    refineCandidatesWithSolvers(context, image, dominators, guidedCache, blockId, targetExpr,
+                                candidates, /*allowWritableSelectReads=*/true);
+  }
+  return candidates;
+}
+
+void appendValidatedTargets(const pass::Context& context, const ByteReader& image,
+                            std::span<const uint64_t> rawTargets,
+                            std::vector<uint64_t>& out) {
+  static constexpr binary::CachePointerDecoder kCachePointer;
+  for (uint64_t va : rawTargets) {
+    if (!cfg_detail::isExecutableCode(context, image, va)) {
+      if (const uint64_t decoded = kCachePointer.decode(va);
+          decoded != va && cfg_detail::isExecutableCode(context, image, decoded)) {
+        va = decoded;
+      } else {
+        continue;
+      }
+    }
+    out.push_back(va);
+  }
+}
 
 class ResolveIndirect final : public pass::FunctionPass {
  public:
@@ -92,6 +415,11 @@ class ResolveIndirect final : public pass::FunctionPass {
     analysis::PathExplorer pathExplorer(
         function, *image, context.entryRegFacts(),
         pathExploreOptions != nullptr ? *pathExploreOptions : kDefaultPathExplore);
+    const analysis::GuidedSymOptions* guidedSymOptions = context.guidedSymOptions();
+    const analysis::GuidedSymOptions defaultGuidedSym;
+    GuidedSymCache guidedCache(
+        function, *image, context.entryRegFacts(),
+        guidedSymOptions != nullptr ? *guidedSymOptions : defaultGuidedSym);
 
     bool changed = false;
     for (const il::BlockId blockId : function.blockHandles()) {
@@ -125,6 +453,13 @@ class ResolveIndirect final : public pass::FunctionPass {
                 const analysis::ValueSet idxVs = eval.eval(tbl->index);
                 if (idxVs.isTop() || idxVs.values().size() > existing.size()) {
                   fresh = tableCandidates(context, *image, eval, dominators, blockId, ops[0]);
+                  if (fresh.empty()) {
+                    fresh = pathEvalCandidates(pathExplorer, terminator.va);
+                    if (fresh.empty()) {
+                      appendValidatedTargets(context, *image,
+                                             guidedCache.targetsFor(blockId, ops[0]), fresh);
+                    }
+                  }
                 }
               }
             } else {
@@ -134,24 +469,16 @@ class ResolveIndirect final : public pass::FunctionPass {
               const analysis::ValueSet targetVs = eval.eval(ops[0]);
               if (!targetVs.isTop() && targetVs.values().size() > existing.size()) {
                 fresh = valueSetCandidates(context, *image, eval, ops[0]);
-                if (fresh.size() > 1) {
-                  const auto solved = analysis::solveIndirectSlice(
-                      function, dominators, *image, context.entryRegFacts(), blockId, ops[0]);
-                  if (!solved.targets.empty()) {
-                    std::vector<uint64_t> refined;
-                    for (const uint64_t va : fresh) {
-                      if (std::find(solved.targets.begin(), solved.targets.end(), va) !=
-                          solved.targets.end()) {
-                        refined.push_back(va);
-                      }
-                    }
-                    if (!refined.empty()) {
-                      fresh = std::move(refined);
-                    }
-                  }
-                }
+                refineCandidatesWithSolvers(context, *image, dominators, guidedCache, blockId,
+                                            ops[0], fresh);
               } else if (targetVs.isTop()) {
                 fresh = pathEvalCandidates(pathExplorer, terminator.va);
+                refineCandidatesWithSolvers(context, *image, dominators, guidedCache, blockId,
+                                            ops[0], fresh, /*allowWritableSelectReads=*/true);
+                if (fresh.empty()) {
+                  appendValidatedTargets(context, *image,
+                                         guidedCache.targetsFor(blockId, ops[0]), fresh);
+                }
               }
             }
             if (!fresh.empty()) {
@@ -196,8 +523,8 @@ class ResolveIndirect final : public pass::FunctionPass {
       obs::checkpoint("resolve-indirect");
       XDEC_SPAN(branchSpan, "resolve", "branch", "va", obs::hex(terminator.va));
       resolveAttempts().add();
-      const bool resolved =
-          resolveOne(context, *image, eval, dominators, pathExplorer, blockId, terminatorId);
+      const bool resolved = resolveOne(context, *image, eval, dominators, pathExplorer,
+                                     guidedCache, blockId, terminatorId);
       branchSpan.set("resolved", resolved);
       if (resolved) {
         resolveResolved().add();
@@ -375,8 +702,8 @@ class ResolveIndirect final : public pass::FunctionPass {
   /// unresolved state and every missing address is reported for the driver.
   static bool resolveOne(pass::Context& context, const ByteReader& image,
                          analysis::ImageEval& eval, const analysis::Dominators& dominators,
-                         analysis::PathExplorer& pathExplorer, il::BlockId blockId,
-                         il::OpId terminatorId) {
+                         analysis::PathExplorer& pathExplorer, GuidedSymCache& guidedCache,
+                         il::BlockId blockId, il::OpId terminatorId) {
     il::Function& function = context.function();
     const auto operands = function.operands(function.op(terminatorId));
     if (operands.empty()) {
@@ -422,23 +749,13 @@ class ResolveIndirect final : public pass::FunctionPass {
     if (candidates.empty()) {
       XDEC_SPAN(span, "resolve", "value-set");
       candidates = valueSetCandidates(context, image, eval, operands[0]);
-      std::erase_if(candidates, skipsOwnTableRead);
-      if (candidates.size() > 1) {
-        const auto solved = analysis::solveIndirectSlice(
-            function, dominators, image, context.entryRegFacts(), blockId, operands[0]);
-        if (!solved.targets.empty()) {
-          std::vector<uint64_t> refined;
-          for (const uint64_t va : candidates) {
-            if (std::find(solved.targets.begin(), solved.targets.end(), va) !=
-                solved.targets.end()) {
-              refined.push_back(va);
-            }
-          }
-          if (!refined.empty()) {
-            candidates = std::move(refined);
-          }
-        }
+      if (candidates.empty()) {
+        candidates = probeCorrelatedSelectCandidates(context, image, operands[0],
+                                                     context.memoryFacts().immutable);
       }
+      std::erase_if(candidates, skipsOwnTableRead);
+      refineCandidatesWithSolvers(context, image, dominators, guidedCache, blockId, operands[0],
+                                  candidates);
     }
     // Shared trampoline `br x8` where `x8 = phi(table_or_const_arm0, arm1, ...)`:
     // resolve each non-undef, non-self arm independently and take the union iff
@@ -487,12 +804,19 @@ class ResolveIndirect final : public pass::FunctionPass {
     if (candidates.empty()) {
       candidates = pathEvalCandidates(pathExplorer, branchVa);
       std::erase_if(candidates, skipsOwnTableRead);
+      refineCandidatesWithSolvers(context, image, dominators, guidedCache, blockId, operands[0],
+                                  candidates, /*allowWritableSelectReads=*/true);
     }
     if (candidates.empty()) {
       XDEC_SPAN(span, "resolve", "keyed-base");
       candidates = keyedBaseCandidates(context, image, eval, dominators, blockId, operands[0],
                                        skipsOwnTableRead);
     }
+    const auto appendFiltered = [&](std::span<const uint64_t> rawTargets) {
+      appendValidatedTargets(context, image, rawTargets, candidates);
+      std::erase_if(candidates, skipsOwnTableRead);
+    };
+
     if (candidates.empty()) {
       // Targeted backward-slice + domain-narrowing concrete solver
       // (see analysis/slice_solver.h): catches path-constrained arithmetic
@@ -500,19 +824,20 @@ class ResolveIndirect final : public pass::FunctionPass {
       XDEC_SPAN(span, "resolve", "slice-solver");
       const auto solved = analysis::solveIndirectSlice(
           function, dominators, image, context.entryRegFacts(), blockId, operands[0]);
-      for (uint64_t va : solved.targets) {
-        if (!cfg_detail::isExecutableCode(context, image, va)) {
-          static constexpr binary::CachePointerDecoder kCachePointer;
-          if (const uint64_t decoded = kCachePointer.decode(va);
-              decoded != va && cfg_detail::isExecutableCode(context, image, decoded)) {
-            va = decoded;
-          } else {
-            continue;
-          }
-        }
-        candidates.push_back(va);
-      }
-      std::erase_if(candidates, skipsOwnTableRead);
+      appendFiltered(solved.targets);
+    }
+    if (candidates.empty()) {
+      // Target-guided forward symbolic execution (see analysis/guided_sym_exec.h):
+      // catches symbolic inputs across Phis, symbolic stack Store->Load spills,
+      // non-dominating path constraints, signed bounds, and shifted range checks.
+      appendFiltered(guidedCache.targetsFor(blockId));
+    }
+    if (candidates.empty()) {
+      // Final relocated-slot fallback for indirect jumps computing targets off
+      // unmodified relative-relocated `.data` pointer slots.
+      XDEC_SPAN(span, "resolve", "relocated-slot");
+      candidates = relocatedSlotCandidates(context, image, eval, dominators, guidedCache,
+                                           blockId, operands[0], skipsOwnTableRead);
     }
 
     if (candidates.empty()) {

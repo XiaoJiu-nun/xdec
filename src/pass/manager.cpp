@@ -70,6 +70,7 @@ Result<std::vector<RunStats>> Manager::run(
     context.setEntryRegFacts(entryRegs_);
     context.setCallSiteFacts(callSiteFacts_);
     context.setPathExploreOptions(pathExplore_);
+    context.setGuidedSymOptions(guidedSym_);
     context.setAbi(abi_);
     context.setRegions(regions_);
     if (names_) {

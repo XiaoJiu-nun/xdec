@@ -12,6 +12,7 @@
 #include "algebra/algebra.h"
 #include "cfg/branch_pattern.h"
 #include "cfg/jump_table_eval.h"
+#include "cfg/path_split.h"
 #include "common/phi_utils.h"
 #include "common/transform.h"
 #include "ssa/ssa_internal.h"
@@ -105,6 +106,14 @@ void removeOrphanedLoads(il::Function& function,
           existingTargets.end();
       if (hasT && hasF) {
         return std::vector<il::BlockId>{direct->trueTarget, direct->falseTarget};
+      }
+    }
+  }
+  uint64_t constVa = 0;
+  if (function.asConstant(targetExpr, constVa)) {
+    for (const il::BlockId blk : existingTargets) {
+      if (function.block(blk).va == constVa) {
+        return std::vector<il::BlockId>{blk};
       }
     }
   }
@@ -290,6 +299,11 @@ class FoldResolvedBranch final : public pass::FunctionPass {
           foldedCond = true;
         }
       }
+    }
+    if (!changed && splitResolvedIndirectPaths(context, function, discardedTargets)) {
+      changed = true;
+      prunedEdges = true;
+      foldedCond = true;
     }
     if (changed) {
       function.rebuildEdges();
