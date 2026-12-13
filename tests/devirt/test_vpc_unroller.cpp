@@ -192,6 +192,69 @@ TEST_CASE("S3 eliminates self-referencing dead local stack slot in loop",
   CHECK(remainingLiveOps > 0);
 }
 
+TEST_CASE("S3 conservatively preserves local stack slots when sp escapes into a Phi",
+          "[passes][ssa][pushan]") {
+  const auto& rf = arm64Engine().program().registers;
+  xdec::il::Function fn(xdec::Arch::AArch64, rf, 0x1000);
+  fn.setMaturity(xdec::il::Maturity::Ssa);
+
+  const auto entry = fn.createBlock(0x1000);
+  const auto left = fn.createBlock(0x1010);
+  const auto right = fn.createBlock(0x1020);
+  const auto merge = fn.createBlock(0x1030);
+  fn.setEntryBlock(entry);
+
+  const auto spReg = rf.find("sp");
+  const auto x0Reg = rf.find("x0");
+  const auto i64 = xdec::il::Type::integer(64);
+  const auto slotA =
+      fn.binary(xdec::il::ExprOp::Sub, fn.entryReg(spReg), fn.constant(i64, 0x10));
+  const auto slotB =
+      fn.binary(xdec::il::ExprOp::Sub, fn.entryReg(spReg), fn.constant(i64, 0x18));
+
+  // Self-referencing store/load on slotA that would otherwise look dead, plus
+  // a Phi merging stack addresses that could alias slotA via derived pointer.
+  fn.appendStore(entry, 0x1000, i64, slotA, fn.constant(i64, 1));
+  const auto cond = fn.binary(xdec::il::ExprOp::CmpNe, fn.entryReg(x0Reg),
+                              fn.constant(i64, 0));
+  fn.appendCondBranch(entry, 0x1004, cond, left, right);
+
+  const auto lv = fn.appendLoad(left, 0x1010, i64, slotA);
+  fn.appendStore(left, 0x1014, i64, slotA,
+                 fn.binary(xdec::il::ExprOp::Add, fn.valueRef(lv),
+                           fn.constant(i64, 4)));
+  fn.appendBranch(left, 0x1018, merge);
+
+  fn.appendBranch(right, 0x1020, merge);
+
+  const std::array<xdec::il::ExprId, 2> phiArgs = {slotB, slotB};
+  const auto phiOp = fn.appendPhi(merge, 0x1030, i64, phiArgs);
+  const auto phiVal = fn.op(phiOp).result;
+  // Derived pointer `phi + 8` aliases `slotA` (sp - 0x18 + 8 == sp - 0x10)!
+  const auto aliasedLoad = fn.appendLoad(
+      merge, 0x1034, i64,
+      fn.binary(xdec::il::ExprOp::Add, fn.valueRef(phiVal), fn.constant(i64, 8)));
+  fn.appendWriteReg(merge, 0x1038, x0Reg, fn.valueRef(aliasedLoad));
+  fn.appendReturn(merge, 0x103c);
+  fn.rebuildEdges();
+
+  xdec::pass::Context ctx(fn);
+  auto opt = xdec::passes::makeSsaOptimizePass();
+  REQUIRE(opt->run(ctx));
+
+  // Stores to slotA must NOT be eliminated because sp escaped into a Phi.
+  std::size_t slotAStores = 0;
+  for (const auto bid : fn.blockHandles()) {
+    for (const auto oid : fn.block(bid).ops) {
+      const auto& op = fn.op(oid);
+      if (op.code == xdec::il::OpCode::Store && fn.operands(op)[0] == slotA) {
+        ++slotAStores;
+      }
+    }
+  }
+  CHECK(slotAStores >= 1);
+}
+
 TEST_CASE("unrollVpcSensitive unrolls trace-free VM with branch and decompiles to C",
           "[devirt][pushan]") {
   // Mini AArch64 bytecode VM at 0x1000:

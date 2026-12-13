@@ -65,6 +65,169 @@ namespace xdec::cli {
 
 namespace {
 
+void collectTagCandidatesFromFunction(const xdec::il::Function& fn,
+                                      std::vector<uint8_t>& out,
+                                      std::size_t cap) {
+  std::unordered_map<uint8_t, uint32_t> counts;
+  auto isNarrowLoad = [&](il::ExprId eid) -> bool {
+    for (unsigned d = 0; d < 4 && eid.valid() && fn.hasExpr(eid); ++d) {
+      const il::Expr& e = fn.expr(eid);
+      if ((e.op == il::ExprOp::ZExt || e.op == il::ExprOp::SExt ||
+           e.op == il::ExprOp::Trunc) &&
+          e.operandCount == 1) {
+        eid = e.operands[0];
+        continue;
+      }
+      if (e.op == il::ExprOp::And && e.operandCount == 2) {
+        uint64_t m = 0;
+        if (fn.asConstant(e.operands[1], m) && m <= 0xff) {
+          eid = e.operands[0];
+          continue;
+        }
+      }
+      if (e.op == il::ExprOp::Value) {
+        const il::ValueId vid{static_cast<uint32_t>(e.immediate)};
+        if (fn.hasValue(vid) && fn.hasOp(fn.value(vid).definition)) {
+          const il::Op& def = fn.op(fn.value(vid).definition);
+          return def.code == il::OpCode::Load && def.type.bits() == 8;
+        }
+      }
+      break;
+    }
+    return false;
+  };
+
+  for (uint32_t idx = 0; idx < fn.exprCount(); ++idx) {
+    const il::ExprId eid{idx};
+    if (!fn.hasExpr(eid)) continue;
+    const il::Expr& e = fn.expr(eid);
+    if ((e.op != il::ExprOp::CmpEq && e.op != il::ExprOp::CmpNe) ||
+        e.operandCount != 2) {
+      continue;
+    }
+    uint64_t c = 0;
+    if (fn.asConstant(e.operands[1], c) && c >= 1 && c <= 0x7f &&
+        isNarrowLoad(e.operands[0])) {
+      ++counts[static_cast<uint8_t>(c)];
+    } else if (fn.asConstant(e.operands[0], c) && c >= 1 && c <= 0x7f &&
+               isNarrowLoad(e.operands[1])) {
+      ++counts[static_cast<uint8_t>(c)];
+    }
+  }
+
+  std::vector<std::pair<uint32_t, uint8_t>> ranked;
+  ranked.reserve(counts.size());
+  for (const auto& [tag, cnt] : counts) {
+    ranked.emplace_back(cnt, tag);
+  }
+  std::sort(ranked.begin(), ranked.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+  for (const auto& [cnt, tag] : ranked) {
+    if (out.size() >= cap) break;
+    if (std::find(out.begin(), out.end(), tag) == out.end()) {
+      out.push_back(tag);
+    }
+  }
+}
+
+void collectDereferencedCtxPointerOffsets(const xdec::il::Function& fn,
+                                          const xdec::spec::SpecEngine& engine,
+                                          std::string_view ctxRegName,
+                                          std::vector<int64_t>& out,
+                                          std::size_t cap) {
+  if (ctxRegName.empty()) return;
+  const auto& regs = engine.program().registers;
+  const il::RegId ctxRegId = regs.find(ctxRegName);
+  if (!ctxRegId.valid()) return;
+  const uint32_t ctxRoot = regs.rootOf(ctxRegId).index();
+
+  std::function<std::optional<int64_t>(il::ExprId, unsigned)> matchCtxOffset =
+      [&](il::ExprId eid, unsigned depth) -> std::optional<int64_t> {
+    if (!eid.valid() || !fn.hasExpr(eid) || depth > 4) return std::nullopt;
+    const il::Expr& e = fn.expr(eid);
+    if (e.op == il::ExprOp::EntryReg &&
+        static_cast<uint32_t>(e.immediate) == ctxRoot) {
+      return int64_t{0};
+    }
+    if ((e.op == il::ExprOp::Add || e.op == il::ExprOp::Sub) &&
+        e.operandCount == 2) {
+      uint64_t c = 0;
+      if (fn.asConstant(e.operands[1], c)) {
+        if (auto baseOff = matchCtxOffset(e.operands[0], depth + 1)) {
+          return e.op == il::ExprOp::Add
+                     ? (*baseOff + static_cast<int64_t>(c))
+                     : (*baseOff - static_cast<int64_t>(c));
+        }
+      }
+      if (e.op == il::ExprOp::Add && fn.asConstant(e.operands[0], c)) {
+        if (auto baseOff = matchCtxOffset(e.operands[1], depth + 1)) {
+          return *baseOff + static_cast<int64_t>(c);
+        }
+      }
+    }
+    return std::nullopt;
+  };
+
+  std::unordered_map<uint32_t, int64_t> loadedCtxPtrVals;
+  for (const il::BlockId bid : fn.blockHandles()) {
+    for (const il::OpId oid : fn.block(bid).ops) {
+      const il::Op& op = fn.op(oid);
+      if (op.code == il::OpCode::Load && op.type.bits() == 64 &&
+          op.result.valid() && !fn.operands(op).empty()) {
+        if (auto off = matchCtxOffset(fn.operands(op)[0], 0);
+            off && *off >= 0 && *off < 0x7ff0 && (*off % 8) == 0) {
+          loadedCtxPtrVals[op.result.index()] = *off;
+        }
+      }
+    }
+  }
+
+  std::unordered_map<int64_t, uint32_t> derefCounts;
+  auto scanAddr = [&](il::ExprId root) {
+    std::vector<il::ExprId> work{root};
+    std::unordered_set<uint32_t> seen;
+    while (!work.empty()) {
+      const il::ExprId id = work.back();
+      work.pop_back();
+      if (!id.valid() || !seen.insert(id.index()).second) continue;
+      const il::Expr& e = fn.expr(id);
+      if (e.op == il::ExprOp::Value) {
+        if (auto it = loadedCtxPtrVals.find(static_cast<uint32_t>(e.immediate));
+            it != loadedCtxPtrVals.end()) {
+          ++derefCounts[it->second];
+        }
+        continue;
+      }
+      for (unsigned k = 0; k < e.operandCount; ++k) {
+        work.push_back(e.operands[k]);
+      }
+    }
+  };
+  for (const il::BlockId bid : fn.blockHandles()) {
+    for (const il::OpId oid : fn.block(bid).ops) {
+      const il::Op& op = fn.op(oid);
+      if ((op.code == il::OpCode::Load || op.code == il::OpCode::Store) &&
+          !fn.operands(op).empty()) {
+        scanAddr(fn.operands(op)[0]);
+      }
+    }
+  }
+
+  std::vector<std::pair<uint32_t, int64_t>> ranked;
+  ranked.reserve(derefCounts.size());
+  for (const auto& [off, cnt] : derefCounts) {
+    ranked.emplace_back(cnt, off);
+  }
+  std::sort(ranked.begin(), ranked.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+  for (const auto& [cnt, off] : ranked) {
+    if (out.size() >= cap) break;
+    if (std::find(out.begin(), out.end(), off) == out.end()) {
+      out.push_back(off);
+    }
+  }
+}
+
 xdec::exec::VmEmuProbeSpec buildVmEmuProbeSpec(
     const xdec::analysis::VmContextProfile& profile,
     const xdec::il::Function* dispatcherFn,
@@ -157,13 +320,27 @@ xdec::exec::VmEmuProbeSpec buildVmEmuProbeSpec(
     spec.vpcOffset = profile.vpcSlot->offset;
   }
 
+  // Generic static scan of `dispatcherFn` for secondary 64-bit pointer slots
+  // inside `ctxBase` that are loaded and subsequently dereferenced (e.g.
+  // constant pools, upvalue tables, VM state structs).
+  if (dispatcherFn != nullptr && !spec.ctxBaseRegName.empty()) {
+    collectDereferencedCtxPointerOffsets(
+        *dispatcherFn, engine, spec.ctxBaseRegName,
+        spec.extraCtxPointerOffsets, 128);
+  }
+
   // Extract up to 3 distinct operand bitfields sorted by shift.
+  // Skip pre-scaled jump-table dispatch masks (e.g. `(insn >> 22) & 0x3f8`
+  // where `(mask & 1) == 0`), which index dispatch tables rather than registers.
   std::vector<xdec::exec::VmEmuBitfield> fields;
   for (const auto& bf : profile.commonBitfields) {
+    if (bf.mask == 0 || (bf.mask & 1ULL) == 0) {
+      continue;
+    }
     const bool dup = std::any_of(fields.begin(), fields.end(), [&](const auto& f) {
       return f.shift == bf.shift && f.mask == bf.mask;
     });
-    if (!dup && bf.mask != 0) {
+    if (!dup) {
       fields.push_back(xdec::exec::VmEmuBitfield{
           static_cast<uint8_t>(bf.shift), bf.mask});
     }
@@ -200,6 +377,7 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
   bool noDeep = false;
   uint64_t deepCap = 256;
   std::optional<uint64_t> devirtVa;
+  std::string devirtFilePath;
   std::optional<uint64_t> bootstrapVa;
   uint64_t bcCount = 256;
   std::optional<uint32_t> bcWidth;
@@ -321,6 +499,10 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
         return 1;
       }
       devirtVa = addr;
+    } else if (opt == "--devirt-file") {
+      std::string_view v;
+      if (!takeValue(opt, v)) return 1;
+      devirtFilePath = std::string(v);
     } else if (opt == "--bootstrap") {
       std::string_view v;
       if (!takeValue(opt, v)) return 1;
@@ -551,6 +733,8 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
   }
 
   xdec::analysis::VmAnalysisResult result;
+  std::unordered_map<uint64_t, std::vector<int64_t>> handlerCtxPtrOffsets;
+  std::unordered_map<uint64_t, std::vector<uint8_t>> handlerTagCandidates;
 
   xdec::decompile::DriverOptions driverOpts = session->driverOptions();
   driverOpts.target = xdec::il::Maturity::Vars;
@@ -916,6 +1100,20 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
           if (auto isoRes = xdec::decompile::decompile(
                   engine, reader, selfVa, registry, isoOpts);
               isoRes && isoRes->function) {
+            if (emuProbe || emuVerify) {
+              auto baseSpec = buildVmEmuProbeSpec(
+                  result.profile, dispatcherFn, engine, emuBackend, 64, {},
+                  selfVa, emuTag);
+              if (!baseSpec.ctxBaseRegName.empty()) {
+                collectDereferencedCtxPointerOffsets(
+                    *isoRes->function, engine, baseSpec.ctxBaseRegName,
+                    handlerCtxPtrOffsets[selfVa], 128);
+              }
+              if (baseSpec.regSlotScale >= 16 && !emuTag.has_value()) {
+                collectTagCandidatesFromFunction(
+                    *isoRes->function, handlerTagCandidates[selfVa], 6);
+              }
+            }
             xdec::analysis::VmAnalysisOptions isoVmOpts = vmOpts;
             isoVmOpts.profileOverride = &result.profile;
             isoVmOpts.maxSliceBlocks =
@@ -927,6 +1125,11 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
               deepMatch.note =
                   deepMatch.note.empty() ? "deep" : (deepMatch.note + "+deep");
               cit->second = std::move(deepMatch);
+            } else if (isoRes->function->blockCount() >= 8) {
+              // Deep lifting recovered a substantial multi-block handler body,
+              // proving any shallow `DispatcherOverhead` (2-3 blocks clipped at
+              // a shared trampoline) was a false positive.
+              cit->second = std::move(deepMatch);
             }
           }
         }
@@ -935,11 +1138,13 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
           const auto newKind = cit->second->kind;
           const bool improves =
               forceDeep ||
-              entry.match.kind == xdec::analysis::VmHandlerKind::Unknown ||
+              (entry.match.kind == xdec::analysis::VmHandlerKind::Unknown &&
+               newKind != xdec::analysis::VmHandlerKind::Unknown) ||
               (entry.match.kind ==
                    xdec::analysis::VmHandlerKind::DispatcherOverhead &&
                newKind != xdec::analysis::VmHandlerKind::DispatcherOverhead) ||
               (sliceHasOpaqueHole(entry.match) &&
+               newKind != xdec::analysis::VmHandlerKind::Unknown &&
                newKind != xdec::analysis::VmHandlerKind::DispatcherOverhead);
           if (improves) {
             entry.match = *cit->second;
@@ -972,6 +1177,58 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
     }
     for (const auto& e : result.entries) {
       if (e.va != 0) allStopAddrs.insert(e.va);
+    }
+    // Also stop immediately at the VM's own fetch/dispatch blocks (multi-way
+    // IndirectBranch dispatchers and blocks writing `insnWordSlot`) so a
+    // finished handler never re-fetches garbage bytecode from `va=0x0` into a
+    // second unrelated handler.
+    if (dispatcherFn != nullptr) {
+      const auto& regs = engine.program().registers;
+      std::optional<uint32_t> ctxRoot;
+      if (auto baseSpec = buildVmEmuProbeSpec(
+              result.profile, nullptr, engine, emuBackend, 64, {}, 0, emuTag);
+          !baseSpec.ctxBaseRegName.empty()) {
+        if (const il::RegId cid = regs.find(baseSpec.ctxBaseRegName); cid.valid()) {
+          ctxRoot = regs.rootOf(cid).index();
+        }
+      }
+      for (const il::BlockId bid : dispatcherFn->blockHandles()) {
+        const il::Block& blk = dispatcherFn->block(bid);
+        if (blk.ops.empty()) continue;
+        const il::Op& term = dispatcherFn->op(blk.ops.back());
+        if (term.code == il::OpCode::IndirectBranch &&
+            dispatcherFn->targets(term).size() >= 6) {
+          if (blk.va != 0) allStopAddrs.insert(blk.va);
+          if (term.va != 0) allStopAddrs.insert(term.va);
+        }
+        if (result.profile.insnWordSlot.has_value() && ctxRoot.has_value()) {
+          const int64_t wantOff = result.profile.insnWordSlot->offset;
+          for (const il::OpId oid : blk.ops) {
+            const il::Op& op = dispatcherFn->op(oid);
+            if (op.code != il::OpCode::Store ||
+                dispatcherFn->operands(op).empty()) {
+              continue;
+            }
+            const il::Expr& ae = dispatcherFn->expr(dispatcherFn->operands(op)[0]);
+            if ((ae.op == il::ExprOp::Add || ae.op == il::ExprOp::Sub) &&
+                ae.operandCount == 2) {
+              uint64_t c = 0;
+              if (dispatcherFn->asConstant(ae.operands[1], c)) {
+                const int64_t off = ae.op == il::ExprOp::Add
+                                        ? static_cast<int64_t>(c)
+                                        : -static_cast<int64_t>(c);
+                const il::Expr& be = dispatcherFn->expr(ae.operands[0]);
+                if (off == wantOff && be.op == il::ExprOp::EntryReg &&
+                    static_cast<uint32_t>(be.immediate) == *ctxRoot) {
+                  if (blk.va != 0) allStopAddrs.insert(blk.va);
+                  if (op.va != 0) allStopAddrs.insert(op.va);
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
     }
     xdec::exec::ExecBlockCache probeBlockCache;
     std::unique_ptr<xdec::exec::IEmulator> sharedEmu;
@@ -1011,6 +1268,30 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
       auto spec = buildVmEmuProbeSpec(
           result.profile, dispatcherFn, engine, emuBackend,
           std::min<uint64_t>(emuBudget, 4096), allStopAddrs, entry.va, emuTag);
+      if (const auto hit = handlerCtxPtrOffsets.find(entry.va);
+          hit != handlerCtxPtrOffsets.end() && !hit->second.empty()) {
+        std::vector<int64_t> merged = hit->second;
+        for (const int64_t off : spec.extraCtxPointerOffsets) {
+          if (merged.size() >= 128) break;
+          if (std::find(merged.begin(), merged.end(), off) == merged.end()) {
+            merged.push_back(off);
+          }
+        }
+        spec.extraCtxPointerOffsets = std::move(merged);
+      }
+      if (const auto thit = handlerTagCandidates.find(entry.va);
+          !emuTag.has_value() && thit != handlerTagCandidates.end() &&
+          !thit->second.empty()) {
+        std::vector<uint8_t> mergedTags = thit->second;
+        for (const uint8_t t : spec.slotTagCandidates) {
+          if (mergedTags.size() >= 8) break;
+          if (std::find(mergedTags.begin(), mergedTags.end(), t) ==
+              mergedTags.end()) {
+            mergedTags.push_back(t);
+          }
+        }
+        spec.slotTagCandidates = std::move(mergedTags);
+      }
       spec.sharedBlockCache = &probeBlockCache;
       spec.reusableEmulator = sharedEmu.get();
       auto probeRes =
@@ -1044,10 +1325,18 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
       }
 
       switch (probeRes->kind) {
-        case xdec::exec::VmEmuOpKind::RegBinOp:
-          entry.match.kind = xdec::analysis::VmHandlerKind::RegBinOp;
+        case xdec::exec::VmEmuOpKind::RegBinOp: {
+          const bool isFloat =
+              probeRes->exprOp == xdec::il::ExprOp::FAdd ||
+              probeRes->exprOp == xdec::il::ExprOp::FSub ||
+              probeRes->exprOp == xdec::il::ExprOp::FMul ||
+              probeRes->exprOp == xdec::il::ExprOp::FDiv;
+          entry.match.kind = isFloat
+                                 ? xdec::analysis::VmHandlerKind::RegFloatBinOp
+                                 : xdec::analysis::VmHandlerKind::RegBinOp;
           entry.match.aluOp = probeRes->exprOp;
           break;
+        }
         case xdec::exec::VmEmuOpKind::RegUnaryOp:
           entry.match.kind = xdec::analysis::VmHandlerKind::RegUnaryOp;
           entry.match.aluOp = probeRes->exprOp;
@@ -1090,7 +1379,7 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
   }
 
   std::optional<std::string> devirtCode;
-  if (devirtVa.has_value()) {
+  if (devirtVa.has_value() || !devirtFilePath.empty()) {
     xdec::devirt::LayeredByteReader layered(reader, driverOpts.memory);
     if (bootstrapVa.has_value()) {
       auto bootRes = xdec::devirt::RuntimeOracle::runBootstrap(
@@ -1100,10 +1389,44 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
         return reportError(bootRes.error());
       }
     }
+    std::vector<std::byte> externalBcBytes;
     xdec::devirt::VmBytecodeLiftOptions bcOpts;
-    bcOpts.entryVa = *devirtVa;
     bcOpts.maxInstructions = static_cast<std::size_t>(bcCount);
-    bcOpts.memory = &layered;
+    if (!devirtFilePath.empty()) {
+      std::ifstream bcIn(devirtFilePath, std::ios::binary);
+      if (!bcIn) {
+        printError("failed to open --devirt-file '{}'", devirtFilePath);
+        return 1;
+      }
+      bcIn.seekg(0, std::ios::end);
+      const std::streamoff sz = bcIn.tellg();
+      bcIn.seekg(0, std::ios::beg);
+      if (sz <= 0) {
+        printError("--devirt-file '{}' is empty", devirtFilePath);
+        return 1;
+      }
+      externalBcBytes.resize(static_cast<std::size_t>(sz));
+      bcIn.read(reinterpret_cast<char*>(externalBcBytes.data()), sz);
+      constexpr uint64_t kExtBcBase = 0x10000ULL;
+      bcOpts.entryVa = kExtBcBase;
+      bcOpts.rawReader = [&externalBcBytes](uint64_t va,
+                                            std::span<std::byte> out) -> xdec::Result<void> {
+        if (va < kExtBcBase) {
+          return xdec::err(xdec::DiagCode::UnmappedAddress,
+                           "external bytecode read below base 0x{:x}", va);
+        }
+        const uint64_t off = va - kExtBcBase;
+        if (off + out.size() > externalBcBytes.size()) {
+          return xdec::err(xdec::DiagCode::UnmappedAddress,
+                           "external bytecode read past end at 0x{:x}", va);
+        }
+        std::copy_n(externalBcBytes.data() + off, out.size(), out.data());
+        return xdec::ok();
+      };
+    } else {
+      bcOpts.entryVa = *devirtVa;
+      bcOpts.memory = &layered;
+    }
     if (bcWidth.has_value()) {
       bcOpts.encoding = xdec::devirt::VmBytecodeLifter::inferEncoding(result, bcWidth);
     }

@@ -757,6 +757,13 @@ Result<VpcUnrollResult> unrollVpcSensitive(const binary::BinaryImage& image,
             }
           }
         }
+        for (const auto& [addr, _] : prev.mem) {
+          if (!succState.mem.contains(addr)) {
+            if (symbolizedMem[succKey].insert(addr).second) {
+              newSymbolized = true;
+            }
+          }
+        }
         return succBlock;
       }
 
@@ -924,6 +931,10 @@ Result<VpcUnrollResult> unrollVpcSensitive(const binary::BinaryImage& image,
             const unsigned bytes = (op.type.bits() + 7) / 8;
             if (addr.isConcrete()) {
               st.writeMem(addr.value, bytes, val);
+            } else {
+              // Soundness: an unknown-address store may alias any mutable
+              // cached byte in abstract memory (rodata/bytecode remain intact).
+              st.mem.clear();
             }
             const il::ExprId dstAddr =
                 cloneExpr(srcFn, *outFn, ops[0], valMap, exprMap);
@@ -1021,10 +1032,50 @@ Result<VpcUnrollResult> unrollVpcSensitive(const binary::BinaryImage& image,
             } else if (target.isPair() && image.isExecutable(target.value) &&
                        image.isExecutable(target.falseValue)) {
               // Correlated 2-way conditional indirect branch (e.g. OLLVM CSEL
-              // over relocated table slots): split directly into CondBranch!
+              // over relocated table slots): collapse every register/memory Pair
+              // sharing `target.condKey` on each arm before scheduling!
               ++resolvedIndirect;
-              const il::BlockId tBlk = scheduleEdge(target.value, st);
-              const il::BlockId fBlk = scheduleEdge(target.falseValue, st);
+              auto sameBranchCond = [&](il::ExprId c1, il::ExprId c2) -> bool {
+                if (c1 == c2) return true;
+                if (!c1.valid() || !c2.valid()) return false;
+                const il::Expr& e1 = srcFn.expr(c1);
+                const il::Expr& e2 = srcFn.expr(c2);
+                if (e1.op == il::ExprOp::FlagCond &&
+                    e2.op == il::ExprOp::FlagCond &&
+                    e1.immediate == e2.immediate) {
+                  const il::Expr& f1 = srcFn.expr(e1.operands[0]);
+                  const il::Expr& f2 = srcFn.expr(e2.operands[0]);
+                  if (f1.op == il::ExprOp::Value && f2.op == il::ExprOp::Value) {
+                    const auto i1 = valMap.find(static_cast<uint32_t>(f1.immediate));
+                    const auto i2 = valMap.find(static_cast<uint32_t>(f2.immediate));
+                    if (i1 != valMap.end() && i2 != valMap.end()) {
+                      if (i1->second == i2->second) return true;
+                      const auto k1 = condKeyByNzcvVal.find(i1->second.index() + 1);
+                      const auto k2 = condKeyByNzcvVal.find(i2->second.index() + 1);
+                      if (k1 != condKeyByNzcvVal.end() &&
+                          k2 != condKeyByNzcvVal.end() &&
+                          k1->second == k2->second) {
+                        return true;
+                      }
+                    }
+                  }
+                }
+                return false;
+              };
+              auto specializeForArm = [&](bool takeTrue) {
+                AbstractState armSt = st;
+                for (auto& [rIdx, rVal] : armSt.regs) {
+                  if (rVal.isPair() && sameBranchCond(rVal.cond, target.cond)) {
+                    rVal = AbstractVal::concrete(takeTrue ? rVal.value
+                                                          : rVal.falseValue);
+                  }
+                }
+                return armSt;
+              };
+              const il::BlockId tBlk =
+                  scheduleEdge(target.value, specializeForArm(true));
+              const il::BlockId fBlk =
+                  scheduleEdge(target.falseValue, specializeForArm(false));
               const il::ExprId dstCond =
                   cloneExpr(srcFn, *outFn, target.cond, valMap, exprMap);
               outFn->appendCondBranch(dstBlock, op.va, dstCond, tBlk, fBlk);

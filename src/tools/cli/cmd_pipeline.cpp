@@ -874,7 +874,10 @@ int commandDecompile(std::string_view path, std::span<const std::string_view> op
     if (enginePath.empty() && maxSpan != 0) {
       driverOptions.fence = {address, address + maxSpan, /*enforce=*/true};
     } else if (enginePath.empty() && sized) {
-      driverOptions.fence = {address, address + entrySymbol->size};
+      driverOptions.fence = {
+          address, address + entrySymbol->size,
+          /*enforce=*/entrySymbol->kind == xdec::binary::SymbolKind::Function &&
+              entrySymbol->size >= 64};
     } else if (enginePath.empty()) {
       std::optional<uint64_t> upper = nextSymbolAfter(image, address);
       if (knownUnwindEntry) {

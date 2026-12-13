@@ -163,9 +163,25 @@ VmInsnEncoding VmBytecodeLifter::inferEncoding(
   std::vector<analysis::VmBitfieldUse> srcs;
   std::optional<analysis::VmBitfieldUse> dst;
   std::optional<analysis::VmBitfieldUse> opField;
+  std::optional<analysis::VmBitfieldUse> scaledOpField;
+  std::optional<analysis::VmBitfieldUse> fieldAtZero;
   unsigned maxEndBit = 0;
 
   for (const auto& bf : allFields) {
+    if (bf.mask == 0) continue;
+    // A pre-scaled mask with trailing zero bits (e.g. `(insn >> 22) & 0x3f8`
+    // for an 8-byte jump-table index) is the opcode dispatch field, not a
+    // register selector.
+    if ((bf.mask & 1ULL) == 0) {
+      const unsigned tz = static_cast<unsigned>(std::countr_zero(bf.mask));
+      const uint32_t normShift = bf.shift + tz;
+      const uint64_t normMask = bf.mask >> tz;
+      maxEndBit = std::max(maxEndBit, normShift + bitWidthOfMask(normMask));
+      if (!scaledOpField.has_value()) {
+        scaledOpField = analysis::VmBitfieldUse{normShift, normMask, "opcode"};
+      }
+      continue;
+    }
     maxEndBit = std::max(maxEndBit, bf.shift + bitWidthOfMask(bf.mask));
     if (bf.role == "dst_reg" && !dst.has_value()) {
       dst = bf;
@@ -174,9 +190,19 @@ VmInsnEncoding VmBytecodeLifter::inferEncoding(
         return s.shift == bf.shift && s.mask == bf.mask;
       });
       if (!dup) srcs.push_back(bf);
-    } else if (bf.role == "field" && bf.shift == 0 && !opField.has_value()) {
-      opField = bf;
+    } else if (bf.role == "field" && bf.shift == 0 && !fieldAtZero.has_value()) {
+      fieldAtZero = bf;
     }
+  }
+
+  if (scaledOpField.has_value()) {
+    opField = scaledOpField;
+    // When opcode lives in high bits, a low-bit `field@0` is typically dst (`A`).
+    if (!dst.has_value() && fieldAtZero.has_value()) {
+      dst = fieldAtZero;
+    }
+  } else if (fieldAtZero.has_value()) {
+    opField = fieldAtZero;
   }
 
   if (forceWordBytes.has_value() &&
