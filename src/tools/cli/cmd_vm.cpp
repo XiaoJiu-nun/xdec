@@ -787,14 +787,72 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
   if (tableAddr.has_value() && !hasDispatcher) {
     // Standalone handler functions referenced from a pointer/offset table.
     const auto slots = readHandlerTable();
+    std::unordered_set<uint64_t> allTableVas;
+    allTableVas.reserve(slots.size());
+    for (const auto& [idx, tva] : slots) {
+      allTableVas.insert(tva);
+    }
+
+    // Bound each standalone handler lift so a handler that branches through an
+    // opaque predicate into a neighboring handler or mega-decoder cannot blow
+    // up scan latency on large (800+ entry) tables.
+    xdec::decompile::DriverOptions handlerOpts = driverOpts;
+    handlerOpts.maxRounds = std::min<unsigned>(driverOpts.maxRounds, 2);
+    handlerOpts.extendWhileProving = false;
+    handlerOpts.sealUnresolvedBranches = true;
+    handlerOpts.maxTotalEntries = 64;
+    handlerOpts.maxDiscoveryPerBranch = 16;
+
     std::unordered_map<uint64_t, xdec::analysis::VmHandlerMatch> cache;
+    std::unordered_map<uint32_t, uint32_t> rfRegVotes;
+    std::unordered_map<uint32_t, uint32_t> ctxRegVotes;
+    std::unordered_map<int64_t, uint32_t> scaleVotes;
+    const auto& archRegs = engine.program().registers;
+
     for (const auto& [idx, targetVa] : slots) {
       auto [it, inserted] = cache.try_emplace(targetVa);
       if (inserted) {
+        xdec::decompile::DriverOptions perHandlerOpts = handlerOpts;
+        perHandlerOpts.isTailCall = [&allTableVas, targetVa](uint64_t /*from*/,
+                                                             uint64_t tgt) {
+          return tgt != targetVa && allTableVas.contains(tgt);
+        };
         auto res = xdec::decompile::decompile(engine, reader, targetVa,
-                                              registry, driverOpts);
+                                              registry, perHandlerOpts);
         if (res && res->function) {
           it->second = xdec::analysis::analyzeVmHandlerFunction(*res->function);
+          if (cache.size() <= 64) {
+            if (auto sit = it->second.bindings.offsets.find("scale");
+                sit != it->second.bindings.offsets.end() && sit->second > 0) {
+              ++scaleVotes[sit->second];
+            }
+            // Vote on EntryReg bases used by indexed vs fixed stores for
+            // direct-threaded `--emu-probe` spec inference.
+            for (const xdec::il::BlockId bid : res->function->blockHandles()) {
+              for (const xdec::il::OpId oid : res->function->block(bid).ops) {
+                const xdec::il::Op& op = res->function->op(oid);
+                if (op.code != xdec::il::OpCode::Store) continue;
+                const auto ops = res->function->operands(op);
+                if (ops.empty()) continue;
+                const xdec::il::Expr& ae = res->function->expr(ops[0]);
+                if (ae.op == xdec::il::ExprOp::Add && ae.operandCount == 2) {
+                  const xdec::il::Expr& b0 = res->function->expr(ae.operands[0]);
+                  uint64_t c = 0;
+                  if (b0.op == xdec::il::ExprOp::EntryReg) {
+                    const uint32_t ridx = static_cast<uint32_t>(b0.immediate);
+                    if (res->function->asConstant(ae.operands[1], c)) {
+                      if (ridx < archRegs.size() &&
+                          archRegs.nameOf(xdec::il::RegId{ridx}) != "sp") {
+                        ++ctxRegVotes[ridx];
+                      }
+                    } else {
+                      ++rfRegVotes[ridx];
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
       const auto& m = it->second;
@@ -806,6 +864,34 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
         ++result.recognized;
       }
       result.entries.push_back(xdec::analysis::VmAnalyzedEntry{idx, targetVa, m});
+    }
+
+    // Populate inferred profile for downstream `--emu-probe` in table-only mode.
+    auto topVote = [](const auto& map) -> std::optional<typename std::decay_t<decltype(map)>::key_type> {
+      uint32_t bestCnt = 0;
+      std::optional<typename std::decay_t<decltype(map)>::key_type> bestKey;
+      for (const auto& [k, v] : map) {
+        if (v > bestCnt) {
+          bestCnt = v;
+          bestKey = k;
+        }
+      }
+      return bestKey;
+    };
+    if (auto bestScale = topVote(scaleVotes)) {
+      result.profile.regSlotScale = *bestScale;
+    }
+    if (auto bestCtx = topVote(ctxRegVotes)) {
+      xdec::analysis::CanonicalBase cb;
+      cb.kind = xdec::analysis::CanonicalBaseKind::EntryReg;
+      cb.regOrParentId = *bestCtx;
+      result.profile.primaryCtxBase = cb;
+    }
+    if (auto bestRf = topVote(rfRegVotes)) {
+      xdec::analysis::CanonicalBase rf;
+      rf.kind = xdec::analysis::CanonicalBaseKind::EntryReg;
+      rf.regOrParentId = *bestRf;
+      result.profile.primaryRegFileBase = rf;
     }
   } else {
     // Dispatcher function (with optional intra-function handler jump table seeded).

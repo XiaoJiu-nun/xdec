@@ -1715,8 +1715,27 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
       continue;
     }
 
-    const il::ExprId coreVal = unwrapCastsAndMasks(fn, st.resolvedVal, false);
+    il::ExprId coreVal = unwrapCastsAndMasks(fn, st.resolvedVal, false);
     if (!coreVal.valid() || !fn.hasExpr(coreVal)) continue;
+    // Unwrap trailing zero-extension masks (`& 0xffffffff` / `& 0xffff` /
+    // `& 0xff`) wrapping an inner ALU expression (e.g. 32-bit masked XOR/ADD).
+    {
+      const il::Expr& ce = fn.expr(coreVal);
+      uint64_t zextMask = 0;
+      if (ce.op == il::ExprOp::And && ce.operandCount == 2 &&
+          fn.asConstant(ce.operands[1], zextMask) &&
+          (zextMask == 0xffffffffULL || zextMask == 0xffffULL ||
+           zextMask == 0xffULL)) {
+        const il::ExprId inner = unwrapCastsAndMasks(fn, ce.operands[0], false);
+        if (inner.valid() && fn.hasExpr(inner)) {
+          const il::ExprOp iop = fn.expr(inner).op;
+          if (isBinaryAlu(iop) || iop == il::ExprOp::Neg ||
+              iop == il::ExprOp::Not) {
+            coreVal = inner;
+          }
+        }
+      }
+    }
     const il::Expr& ve = fn.expr(coreVal);
 
     const uint32_t storeBits = st.raw ? st.raw->widthBits : 0;
@@ -1733,23 +1752,52 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
                                           baseScore);
     };
 
-    // Dereferenced memory store: *(*(reg) + off) = src_val
-    if (!st.dst.isIndexed) {
-      const DerefLoad ptrLoad = inspectLoadedExpr(fn, st.dst.slot.base, fwd);
-      if (ptrLoad.isLoad && classifySlotRole(ptrLoad.slotInfo)) {
-        const DerefLoad valLoad = inspectLoadedExpr(fn, coreVal, fwd);
-        if (valLoad.isLoad && classifySlotRole(valLoad.slotInfo)) {
-          if (!detail::isFixedCtxSyncStore(profile, st.dst, ptrLoad)) {
-            VmHandlerMatch m;
-            m.kind = VmHandlerKind::RegStoreMem;
-            m.bindings.offsets["mem_off"] = st.dst.slot.offset;
-            if (ptrLoad.slotInfo.fixedSlot.has_value()) {
-              m.bindings.offsets["base_off"] = ptrLoad.slotInfo.slot.offset;
-            }
-            m.note = ptrLoad.slotInfo.isIndexed ? "indexed-ptr" : "fixed-ptr";
-            consider(std::move(m), ptrLoad.slotInfo.isIndexed ? 91 : 86);
-            continue;
+    auto findBasePtrRegLoad = [&](il::ExprId ptrExpr) -> DerefLoad {
+      DerefLoad direct = inspectLoadedExpr(fn, ptrExpr, fwd);
+      if (direct.isLoad && classifySlotRole(direct.slotInfo)) {
+        return direct;
+      }
+      const il::ExprId unwrapped = unwrapCastsAndMasks(fn, ptrExpr, true);
+      if (unwrapped.valid() && fn.hasExpr(unwrapped)) {
+        const il::Expr& pe = fn.expr(unwrapped);
+        if ((pe.op == il::ExprOp::Add || pe.op == il::ExprOp::Sub) &&
+            pe.operandCount == 2) {
+          DerefLoad a = inspectLoadedExpr(fn, pe.operands[0], fwd);
+          if (a.isLoad && classifySlotRole(a.slotInfo)) return a;
+          if (pe.op == il::ExprOp::Add) {
+            DerefLoad b = inspectLoadedExpr(fn, pe.operands[1], fwd);
+            if (b.isLoad && classifySlotRole(b.slotInfo)) return b;
           }
+        }
+      }
+      return {};
+    };
+
+    // Dereferenced memory store: *(*(reg) + off) = src_val or
+    // *(R[base] + R[idx]) = R[val] / *(vPC + off).
+    // Never fire when `st.dst` itself is a register-file slot (e.g. `R[dst]`
+    // accessed via a `regFilePtr` loaded from `ctx`).
+    if (!classifySlotRole(st.dst)) {
+      const DerefLoad ptrLoad = findBasePtrRegLoad(st.dst.slot.base);
+      if (ptrLoad.isLoad) {
+        const DerefLoad valLoad = inspectLoadedExpr(fn, coreVal, fwd);
+        const bool valIsReg = valLoad.isLoad && classifySlotRole(valLoad.slotInfo);
+        const bool valIsBcImm =
+            !valIsReg && valLoad.isLoad && !valLoad.slotInfo.isIndexed &&
+            valLoad.slotInfo.fixedSlot.has_value() &&
+            !valLoad.slotInfo.fixedSlot->base.isHostSp &&
+            valLoad.slotInfo.fixedSlot->base.kind == CanonicalBaseKind::EntryReg;
+        if ((valIsReg || valIsBcImm) &&
+            !detail::isFixedCtxSyncStore(profile, st.dst, ptrLoad)) {
+          VmHandlerMatch m;
+          m.kind = VmHandlerKind::RegStoreMem;
+          m.bindings.offsets["mem_off"] = st.dst.slot.offset;
+          if (ptrLoad.slotInfo.fixedSlot.has_value()) {
+            m.bindings.offsets["base_off"] = ptrLoad.slotInfo.slot.offset;
+          }
+          m.note = ptrLoad.slotInfo.isIndexed ? "indexed-ptr" : "fixed-ptr";
+          consider(std::move(m), ptrLoad.slotInfo.isIndexed ? 91 : 86);
+          continue;
         }
       }
     }
@@ -1803,10 +1851,11 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
       }
     }
 
-    // Unary ALU (Neg / Not / FNeg) into register slot
+    // Unary ALU (Neg / Not / FNeg / FAbs / FSqrt) into register slot
     if (ve.operandCount == 1 &&
         (ve.op == il::ExprOp::Neg || ve.op == il::ExprOp::Not ||
-         ve.op == il::ExprOp::FNeg)) {
+         ve.op == il::ExprOp::FNeg || ve.op == il::ExprOp::FAbs ||
+         ve.op == il::ExprOp::FSqrt)) {
       const DerefLoad src = inspectLoadedExpr(fn, ve.operands[0], fwd);
       if (src.isLoad && classifySlotRole(src.slotInfo)) {
         VmHandlerMatch m;
@@ -1825,11 +1874,28 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
 
     // Binary ALU / Compare / Float / BinOpImm into register slot
     if (ve.operandCount == 2 && isBinaryAlu(ve.op)) {
+      il::ExprId rhsOperand = ve.operands[1];
+      // Unwrap architectural shift-amount masks (`& 63`, `& 31`, `& 15`, `& 7`)
+      // emitted when lifting variable-count shifts (`lsl`/`lsr`/`asr`).
+      if (ve.op == il::ExprOp::Shl || ve.op == il::ExprOp::ShrU ||
+          ve.op == il::ExprOp::ShrS) {
+        const il::ExprId unwrappedRhs = unwrapCastsAndMasks(fn, rhsOperand, true);
+        if (unwrappedRhs.valid() && fn.hasExpr(unwrappedRhs)) {
+          const il::Expr& re = fn.expr(unwrappedRhs);
+          uint64_t shiftMask = 0;
+          if (re.op == il::ExprOp::And && re.operandCount == 2 &&
+              fn.asConstant(re.operands[1], shiftMask) &&
+              (shiftMask == 7 || shiftMask == 15 || shiftMask == 31 ||
+               shiftMask == 63)) {
+            rhsOperand = re.operands[0];
+          }
+        }
+      }
       const DerefLoad l0 = inspectLoadedExpr(fn, ve.operands[0], fwd);
-      const DerefLoad l1 = inspectLoadedExpr(fn, ve.operands[1], fwd);
+      const DerefLoad l1 = inspectLoadedExpr(fn, rhsOperand, fwd);
       uint64_t imm = 0;
       const bool c0 = fn.asConstant(unwrapCastsAndMasks(fn, ve.operands[0], true), imm);
-      const bool c1 = fn.asConstant(unwrapCastsAndMasks(fn, ve.operands[1], true), imm);
+      const bool c1 = fn.asConstant(unwrapCastsAndMasks(fn, rhsOperand, true), imm);
 
       const bool l0Valid = l0.isLoad && classifySlotRole(l0.slotInfo);
       const bool l1Valid = l1.isLoad && classifySlotRole(l1.slotInfo);
@@ -1937,6 +2003,9 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
           const DerefLoad inner =
               inspectLoadedExpr(fn, outer.slotInfo.slot.base, fwd);
           bool reachedRoot = inner.isLoad && classifySlotRole(inner.slotInfo);
+          if (!reachedRoot && findBasePtrRegLoad(outer.slotInfo.slot.base).isLoad) {
+            reachedRoot = true;
+          }
           std::string memNote = dstTag + "+deref";
           if (!reachedRoot && st.dst.isIndexed && !narrowTagSubfield &&
               inner.isLoad && inner.slotInfo.valid) {
@@ -2015,10 +2084,75 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
       }
     }
 
-    // Register Load Const from bytecode stream: `R[A] = *(vPC + off)` in
-    // direct-threaded / variable-width bytecode VMs.
+    // Direct-threaded unconditional vPC jump (when no dispatcher-wide vpcSlot
+    // profile is present): a handler whose sole store updates a fixed non-SP
+    // ctx slot with a dynamically loaded offset (`vPC + *(vPC+off)<<k` or
+    // `R[idx] + *(vPC+off)`) and ends in a tail indirect dispatch.
+    if (!profile.vpcSlot.has_value() && realStores.size() == 1 &&
+        !st.dst.isIndexed && st.dst.fixedSlot.has_value() &&
+        !st.dst.fixedSlot->base.isHostSp &&
+        st.dst.fixedSlot->base.kind == CanonicalBaseKind::EntryReg &&
+        ve.operandCount == 2 &&
+        (ve.op == il::ExprOp::Add || ve.op == il::ExprOp::Sub)) {
+      std::function<bool(il::ExprId, unsigned)> containsLoad =
+          [&](il::ExprId eid, unsigned depth) -> bool {
+        if (!eid.valid() || !fn.hasExpr(eid) || depth > 5) return false;
+        const DerefLoad dl = inspectLoadedExpr(fn, eid, fwd);
+        if (dl.isLoad) return true;
+        const il::Expr& e = fn.expr(eid);
+        for (uint8_t k = 0; k < e.operandCount; ++k) {
+          if (containsLoad(e.operands[k], depth + 1)) return true;
+        }
+        return false;
+      };
+      bool hasTailDispatch = false;
+      for (const il::BlockId bid : slice.blocks) {
+        if (!bid.valid() || !fn.hasBlock(bid)) continue;
+        const il::Block& blk = fn.block(bid);
+        if (blk.empty()) continue;
+        const il::OpCode tc = fn.op(blk.terminator()).code;
+        if (tc == il::OpCode::IndirectBranch || tc == il::OpCode::Unimplemented) {
+          hasTailDispatch = true;
+          break;
+        }
+      }
+      if (hasTailDispatch &&
+          (containsLoad(ve.operands[0], 0) || containsLoad(ve.operands[1], 0))) {
+        VmHandlerMatch m;
+        m.kind = VmHandlerKind::VmJump;
+        m.bindings.offsets["pc_off"] = st.dst.slot.offset;
+        m.note = "direct-vpc";
+        consider(std::move(m), 76);
+        continue;
+      }
+      uint64_t stepConst = 0;
+      if (hasTailDispatch && ve.op == il::ExprOp::Add &&
+          fn.asConstant(ve.operands[1], stepConst) && stepConst > 0 &&
+          stepConst <= 64) {
+        VmHandlerMatch m;
+        m.kind = VmHandlerKind::DispatcherOverhead;
+        m.bindings.offsets["pc_off"] = st.dst.slot.offset;
+        m.note = "nop-advance";
+        consider(std::move(m), 72);
+        continue;
+      }
+    }
+
+    // Register Load Const from bytecode stream: `R[A] = *(vPC + off)` or
+    // `R[A] = *(vPC + off) << k` in direct-threaded / variable-width VMs.
     if (st.dst.isIndexed && !narrowTagSubfield) {
-      const DerefLoad src = inspectLoadedExpr(fn, coreVal, fwd);
+      il::ExprId bcCand = coreVal;
+      bool shiftedBc = false;
+      if (ve.operandCount == 2 &&
+          (ve.op == il::ExprOp::Shl || ve.op == il::ExprOp::ShrU ||
+           ve.op == il::ExprOp::ShrS)) {
+        uint64_t shAmt = 0;
+        if (fn.asConstant(ve.operands[1], shAmt) && shAmt > 0 && shAmt < 64) {
+          bcCand = ve.operands[0];
+          shiftedBc = true;
+        }
+      }
+      const DerefLoad src = inspectLoadedExpr(fn, bcCand, fwd);
       if (src.isLoad && !src.slotInfo.isIndexed &&
           src.slotInfo.fixedSlot.has_value() &&
           !src.slotInfo.fixedSlot->base.isHostSp &&
@@ -2027,7 +2161,7 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
         m.kind = VmHandlerKind::RegLoadConst;
         m.bindings.offsets["scale"] = st.dst.slot.scale;
         m.bindings.offsets["imm_off"] = src.slotInfo.fixedSlot->offset;
-        m.note = dstTag + "+bcimm";
+        m.note = dstTag + (shiftedBc ? "+bcimm-shift" : "+bcimm");
         consider(std::move(m), scoreRegOp(86, false));
         continue;
       }
