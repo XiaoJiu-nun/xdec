@@ -50,9 +50,16 @@ namespace xdec::analysis::detail {
     return false;
   }
   if (s.isIndexed) {
-    return !profile.primaryRegFileBase.has_value() ||
-           s.baseCanonical == *profile.primaryRegFileBase ||
-           s.slot.scale == profile.regSlotScale;
+    if (!profile.primaryRegFileBase.has_value() ||
+        s.baseCanonical == *profile.primaryRegFileBase ||
+        s.slot.scale == profile.regSlotScale) {
+      return true;
+    }
+    // Allow secondary indexed register files (e.g. a dedicated FP/SIMD register
+    // file in a direct-threaded VM with `scale = 4/8/16` alongside the GPR file).
+    return s.baseCanonical.kind == CanonicalBaseKind::EntryReg &&
+           !s.baseCanonical.isHostSp &&
+           (s.slot.scale == 4 || s.slot.scale == 8 || s.slot.scale == 16);
   }
   if (!s.fixedSlot.has_value()) {
     return false;

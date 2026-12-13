@@ -1774,11 +1774,27 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
     };
 
     // Dereferenced memory store: *(*(reg) + off) = src_val or
-    // *(R[base] + R[idx]) = R[val] / *(vPC + off).
-    // Never fire when `st.dst` itself is a register-file slot (e.g. `R[dst]`
-    // accessed via a `regFilePtr` loaded from `ctx`).
-    if (!classifySlotRole(st.dst)) {
-      const DerefLoad ptrLoad = findBasePtrRegLoad(st.dst.slot.base);
+    // *(R[base] + R[idx] / *(vPC + off)) = R[val] / *(vPC + off).
+    // Only consider unindexed stores or unscaled (`scale == 1`) dynamic-offset
+    // stores so indexed register-file writes (`scale >= 4`) never enter here.
+    if (!st.dst.isIndexed || st.dst.slot.scale == 1) {
+      DerefLoad ptrLoad = findBasePtrRegLoad(st.dst.slot.base);
+      if (!ptrLoad.isLoad && st.dst.isIndexed && st.dst.slot.scale == 1 &&
+          st.dst.slot.index.valid()) {
+        ptrLoad = findBasePtrRegLoad(st.dst.slot.index);
+      }
+      // Also allow stores through a fixed non-SP EntryReg pointer slot with a
+      // non-zero offset (e.g. `*(R[sp] - 8) = imm` when `vSP` lives at a fixed
+      // register-file slot and no central dispatcher profile identified it).
+      if (!ptrLoad.isLoad && !st.dst.isIndexed && st.dst.slot.offset != 0) {
+        const DerefLoad fixedPtr = inspectLoadedExpr(fn, st.dst.slot.base, fwd);
+        if (fixedPtr.isLoad && !fixedPtr.slotInfo.isIndexed &&
+            fixedPtr.slotInfo.fixedSlot.has_value() &&
+            !fixedPtr.slotInfo.fixedSlot->base.isHostSp &&
+            fixedPtr.slotInfo.fixedSlot->base.kind == CanonicalBaseKind::EntryReg) {
+          ptrLoad = fixedPtr;
+        }
+      }
       if (ptrLoad.isLoad) {
         const DerefLoad valLoad = inspectLoadedExpr(fn, coreVal, fwd);
         const bool valIsReg = valLoad.isLoad && classifySlotRole(valLoad.slotInfo);
@@ -2004,6 +2020,11 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
               inspectLoadedExpr(fn, outer.slotInfo.slot.base, fwd);
           bool reachedRoot = inner.isLoad && classifySlotRole(inner.slotInfo);
           if (!reachedRoot && findBasePtrRegLoad(outer.slotInfo.slot.base).isLoad) {
+            reachedRoot = true;
+          }
+          if (!reachedRoot && outer.slotInfo.isIndexed &&
+              outer.slotInfo.slot.scale == 1 && outer.slotInfo.slot.index.valid() &&
+              findBasePtrRegLoad(outer.slotInfo.slot.index).isLoad) {
             reachedRoot = true;
           }
           std::string memNote = dstTag + "+deref";

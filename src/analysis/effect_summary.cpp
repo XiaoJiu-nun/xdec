@@ -81,6 +81,49 @@ void collectAdditiveTerms(const il::Function& function, il::ExprId id, int64_t s
       return outIndex.valid();
     }
   }
+  // Recognize bitfield-lowered left shifts such as ARM64 `lsl xD, xN, #k`
+  // (`ubfm`), which lift as `and(rotr(xN, 64 - k), -(1ULL << k))` (optionally
+  // wrapped in an outer `and(..., -1)`).
+  {
+    il::ExprId cur = unwrapped;
+    for (unsigned d = 0; d < 2 && cur.valid(); ++d) {
+      const il::Expr& ae = function.expr(cur);
+      uint64_t m = 0;
+      if (ae.op == il::ExprOp::And && ae.operandCount == 2 &&
+          function.asConstant(ae.operands[1], m) && m == ~uint64_t{0}) {
+        cur = unwrapCasts(function, ae.operands[0]);
+        continue;
+      }
+      break;
+    }
+    if (cur.valid()) {
+      const il::Expr& ae = function.expr(cur);
+      uint64_t mask = 0;
+      if (ae.op == il::ExprOp::And && ae.operandCount == 2 &&
+          function.asConstant(ae.operands[1], mask)) {
+        const il::ExprId rotId = unwrapCasts(function, ae.operands[0]);
+        if (rotId.valid()) {
+          const il::Expr& re = function.expr(rotId);
+          uint64_t rotAmt = 0;
+          if (re.op == il::ExprOp::RotR && re.operandCount == 2 &&
+              function.asConstant(re.operands[1], rotAmt)) {
+            const uint32_t bits = re.type.bits();
+            if ((bits == 64 || bits == 32) && rotAmt < bits) {
+              const uint64_t k = bits - rotAmt;
+              const uint64_t widthMask =
+                  bits == 64 ? ~uint64_t{0} : uint64_t{0xffffffffu};
+              const uint64_t expectedMask = (widthMask << k) & widthMask;
+              if (k >= 1 && k <= 6 && (mask & widthMask) == expectedMask) {
+                outIndex = unwrapCasts(function, re.operands[0]);
+                outScale = sign * static_cast<int64_t>(uint64_t{1} << k);
+                return outIndex.valid();
+              }
+            }
+          }
+        }
+      }
+    }
+  }
   return false;
 }
 
