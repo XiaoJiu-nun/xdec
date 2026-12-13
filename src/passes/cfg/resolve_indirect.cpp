@@ -757,47 +757,99 @@ class ResolveIndirect final : public pass::FunctionPass {
       refineCandidatesWithSolvers(context, image, dominators, guidedCache, blockId, operands[0],
                                   candidates);
     }
-    // Shared trampoline `br x8` where `x8 = phi(table_or_const_arm0, arm1, ...)`:
-    // resolve each non-undef, non-self arm independently and take the union iff
-    // every real arm resolves soundly.
+    // Shared trampoline `br x8` where `x8 = phi(arm0, arm1, ...)` OR
+    // `x8 = f(phi(arm0, arm1, ...))` (e.g. `add(phi, -key)` in keyed jump
+    // trampolines): resolve each non-undef, non-self arm independently and
+    // take the union iff every real arm resolves soundly.
     if (candidates.empty()) {
-      const il::Expr& targetExpr = function.expr(operands[0]);
-      if (targetExpr.op == il::ExprOp::Value) {
-        const il::ValueId vid{static_cast<uint32_t>(targetExpr.immediate)};
-        if (function.hasValue(vid) && function.hasOp(function.value(vid).definition) &&
-            function.op(function.value(vid).definition).code == il::OpCode::Phi) {
-          const auto arms = function.operands(function.op(function.value(vid).definition));
-          std::vector<uint64_t> unionTargets;
-          bool allResolved = !arms.empty();
-          bool anyArm = false;
-          for (const il::ExprId arm : arms) {
-            if (arm == operands[0]) {
-              continue;
+      il::ExprId phiExpr = il::ExprId::invalid();
+      il::OpId phiOpId = il::OpId::invalid();
+      {
+        std::vector<std::pair<il::ExprId, unsigned>> work{{operands[0], 0}};
+        std::unordered_set<uint32_t> seen;
+        while (!work.empty() && !phiExpr.valid()) {
+          const auto [cur, depth] = work.back();
+          work.pop_back();
+          if (depth > 6 || !cur.valid() || !function.hasExpr(cur) ||
+              !seen.insert(cur.index()).second) {
+            continue;
+          }
+          const il::Expr& ce = function.expr(cur);
+          if (ce.op == il::ExprOp::Value) {
+            const il::ValueId vid{static_cast<uint32_t>(ce.immediate)};
+            if (function.hasValue(vid) && function.hasOp(function.value(vid).definition) &&
+                function.op(function.value(vid).definition).code == il::OpCode::Phi) {
+              phiExpr = cur;
+              phiOpId = function.value(vid).definition;
+              break;
             }
-            const il::ExprOp armOp = function.expr(arm).op;
-            if (armOp == il::ExprOp::Undef || armOp == il::ExprOp::EntryReg) {
-              continue;
-            }
-            anyArm = true;
-            std::vector<uint64_t> armCands =
-                tableCandidates(context, image, eval, dominators, blockId, arm);
+            continue;
+          }
+          for (uint32_t i = 0; i < ce.operandCount; ++i) {
+            work.emplace_back(ce.operands[i], depth + 1);
+          }
+        }
+      }
+      if (phiExpr.valid() && phiOpId.valid()) {
+        const bool isDirectPhi = (phiExpr == operands[0]);
+        const auto arms = function.operands(function.op(phiOpId));
+        std::vector<uint64_t> unionTargets;
+        bool allResolved = !arms.empty();
+        bool anyArm = false;
+        for (const il::ExprId arm : arms) {
+          if (arm == phiExpr || arm == operands[0]) {
+            continue;
+          }
+          const il::ExprOp armOp = function.expr(arm).op;
+          if (armOp == il::ExprOp::Undef || armOp == il::ExprOp::EntryReg) {
+            continue;
+          }
+          anyArm = true;
+          std::vector<uint64_t> armCands;
+          if (isDirectPhi) {
+            armCands = tableCandidates(context, image, eval, dominators, blockId, arm);
             if (armCands.empty()) {
               armCands = valueSetCandidates(context, image, eval, arm);
             }
-            if (armCands.empty()) {
-              allResolved = false;
-              break;
-            }
-            for (const uint64_t va : armCands) {
-              if (std::find(unionTargets.begin(), unionTargets.end(), va) == unionTargets.end()) {
-                unionTargets.push_back(va);
+          } else {
+            const analysis::ValueSet armVs = eval.eval(arm);
+            if (!armVs.isTop() && !armVs.values().empty() && armVs.values().size() <= 8) {
+              bool allArmValsOk = true;
+              for (const uint64_t av : armVs.values()) {
+                analysis::ImageEval armEval(function, image, context.entryRegFacts(),
+                                            context.memoryFacts().immutable,
+                                            context.callSiteFacts());
+                armEval.setExprOverride(phiExpr, av);
+                const auto subCands =
+                    valueSetCandidates(context, image, armEval, operands[0]);
+                if (subCands.empty()) {
+                  allArmValsOk = false;
+                  break;
+                }
+                for (const uint64_t va : subCands) {
+                  if (std::find(armCands.begin(), armCands.end(), va) == armCands.end()) {
+                    armCands.push_back(va);
+                  }
+                }
+              }
+              if (!allArmValsOk) {
+                armCands.clear();
               }
             }
           }
-          if (allResolved && anyArm) {
-            std::erase_if(unionTargets, skipsOwnTableRead);
-            candidates = std::move(unionTargets);
+          if (armCands.empty()) {
+            allResolved = false;
+            break;
           }
+          for (const uint64_t va : armCands) {
+            if (std::find(unionTargets.begin(), unionTargets.end(), va) == unionTargets.end()) {
+              unionTargets.push_back(va);
+            }
+          }
+        }
+        if (allResolved && anyArm) {
+          std::erase_if(unionTargets, skipsOwnTableRead);
+          candidates = std::move(unionTargets);
         }
       }
     }

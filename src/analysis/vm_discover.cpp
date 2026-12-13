@@ -320,7 +320,12 @@ VmDiscoveryResult discoverVmCandidates(const binary::BinaryImage& image,
       }
       dc.associatedTableVa = tbl.tableVa;
       dc.associatedTableCount = tbl.count;
-      dc.score = tbl.score + 50U;
+      // An intra-function jump table with many unique handlers is a much
+      // stronger VM signal than raw indirect-branch density (which OLLVM-CFF
+      // inflates across large non-VM functions).
+      const uint32_t tableTierBonus =
+          tbl.uniqueTargets >= 32 ? 400U : (tbl.uniqueTargets >= 16 ? 200U : 50U);
+      dc.score = tbl.score * 2U + tableTierBonus;
       result.dispatchers.push_back(std::move(dc));
     }
   }
@@ -355,14 +360,26 @@ VmDiscoveryResult discoverVmCandidates(const binary::BinaryImage& image,
               dc.symbolName = s->name;
             }
             dc.indirectBranches = brCount;
-            dc.score = brCount;
+            dc.score = std::min<uint32_t>(brCount, 240U);
             result.dispatchers.push_back(std::move(dc));
           } else {
             for (auto& existing : result.dispatchers) {
               if (existing.va == candVa) {
                 existing.indirectBranches =
                     std::max(existing.indirectBranches, brCount);
-                existing.score += brCount / 2;
+                // Cap raw br-density bonus so huge OLLVM functions without a
+                // handler table cannot outrank real jump-table VM dispatchers.
+                const uint32_t baseTableScore =
+                    existing.associatedTableVa.has_value()
+                        ? (existing.score - std::min<uint32_t>(existing.indirectBranches, 240U))
+                        : 0U;
+                const uint32_t cappedBr =
+                    std::min<uint32_t>(existing.indirectBranches, 240U);
+                if (!existing.associatedTableVa.has_value()) {
+                  existing.score = std::min<uint32_t>(existing.score + brCount / 4U, 320U);
+                } else {
+                  existing.score = std::max(existing.score, baseTableScore + cappedBr);
+                }
                 break;
               }
             }

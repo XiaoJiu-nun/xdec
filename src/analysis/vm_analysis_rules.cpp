@@ -83,6 +83,15 @@ namespace xdec::analysis::detail {
     return SemanticTier::PrimaryVmOp;
   }
   const bool isNarrow = storeBits > 0 && storeBits <= 16;
+  const bool isTagSubfield =
+      profile.regSlotScale >= 16 && dstOffset > 0 &&
+      dstOffset < profile.regSlotScale && storeBits > 0 && storeBits <= 32;
+  // Writing a constant into a tagged-union slot's non-zero metadata/tag field
+  // (e.g. `slot[i].tag = TYPE_INT`) is type-tag bookkeeping, not loading a
+  // constant payload into the virtual register.
+  if (isTagSubfield && kind == VmHandlerKind::RegLoadConst) {
+    return SemanticTier::Rejected;
+  }
   if (dstIsIndexed) {
     if (isNarrow && dstOffset != 0) {
       return SemanticTier::TagSubfieldWrite;

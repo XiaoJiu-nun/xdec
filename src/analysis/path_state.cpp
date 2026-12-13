@@ -135,13 +135,33 @@ SymValueSet PathState::evalValue(il::ValueId id) {
   if (!function_->hasValue(id)) {
     return SymValueSet::top();
   }
-  if (overrideEnv_ != nullptr && overrideEnv_->reloadableLoads.contains(id.index())) {
-    const il::OpId defId = function_->value(id).definition;
-    if (function_->hasOp(defId)) {
-      const il::Op& def = function_->op(defId);
-      const auto ops = function_->operands(def);
-      if (def.code == il::OpCode::Load && !ops.empty()) {
-        return loadFrom(eval(ops[0]), def.type);
+  if (overrideEnv_ != nullptr) {
+    const bool fullReload = overrideEnv_->reloadableLoads.contains(id.index());
+    const bool imgOnlyReload =
+        !fullReload && overrideEnv_->imageOnlyReloadableLoads.contains(id.index());
+    if (fullReload || imgOnlyReload) {
+      const il::OpId defId = function_->value(id).definition;
+      if (function_->hasOp(defId)) {
+        const il::Op& def = function_->op(defId);
+        const auto ops = function_->operands(def);
+        if (def.code == il::OpCode::Load && !ops.empty()) {
+          const SymValueSet addrs = eval(ops[0]);
+          if (fullReload) {
+            return loadFrom(addrs, def.type);
+          }
+          if (!addrs.isTop() && !addrs.values().empty()) {
+            bool hitsLocal = false;
+            for (const uint64_t a : addrs.values()) {
+              if (localStore_.contains(a)) {
+                hitsLocal = true;
+                break;
+              }
+            }
+            if (!hitsLocal) {
+              return loadFrom(addrs, def.type);
+            }
+          }
+        }
       }
     }
   }
@@ -326,10 +346,27 @@ namespace {
   }
   const il::Expr& ea = function.expr(a);
   const il::Expr& eb = function.expr(b);
-  if (ea.op == eb.op && ea.type == eb.type &&
-      (ea.op == il::ExprOp::ZExt || ea.op == il::ExprOp::SExt || ea.op == il::ExprOp::Trunc) &&
-      ea.operandCount == 1 && eb.operandCount == 1) {
-    return areEquivalentOperands(function, ea.operands[0], eb.operands[0], depth + 1);
+  if (ea.op == eb.op && ea.type == eb.type) {
+    if ((ea.op == il::ExprOp::Const || ea.op == il::ExprOp::EntryReg) &&
+        ea.immediate == eb.immediate) {
+      return true;
+    }
+    if ((ea.op == il::ExprOp::ZExt || ea.op == il::ExprOp::SExt || ea.op == il::ExprOp::Trunc) &&
+        ea.operandCount == 1 && eb.operandCount == 1) {
+      return areEquivalentOperands(function, ea.operands[0], eb.operands[0], depth + 1);
+    }
+    if ((ea.op == il::ExprOp::Add || ea.op == il::ExprOp::Sub) &&
+        ea.operandCount == 2 && eb.operandCount == 2) {
+      if (areEquivalentOperands(function, ea.operands[0], eb.operands[0], depth + 1) &&
+          areEquivalentOperands(function, ea.operands[1], eb.operands[1], depth + 1)) {
+        return true;
+      }
+      if (ea.op == il::ExprOp::Add &&
+          areEquivalentOperands(function, ea.operands[0], eb.operands[1], depth + 1) &&
+          areEquivalentOperands(function, ea.operands[1], eb.operands[0], depth + 1)) {
+        return true;
+      }
+    }
   }
   if (ea.op == il::ExprOp::Value && eb.op == il::ExprOp::Value) {
     const il::ValueId va{static_cast<uint32_t>(ea.immediate)};
@@ -349,7 +386,8 @@ namespace {
     }
     const auto opsA = function.operands(opA);
     const auto opsB = function.operands(opB);
-    if (opsA.empty() || opsB.empty() || opsA[0] != opsB[0]) {
+    if (opsA.empty() || opsB.empty() ||
+        !areEquivalentOperands(function, opsA[0], opsB[0], depth + 1)) {
       return false;
     }
     // Sound intra-block check: both Loads must live in the same block with no
@@ -478,22 +516,35 @@ SymValueSet PathState::evalCorrelated(il::ExprId id, il::BlockId currentBlock) {
     return SymValueSet::top();
   }
   std::unordered_set<uint32_t> reloadableLoads;
+  std::unordered_set<uint32_t> imageOnlyReloadableLoads;
   if (currentBlock.valid() && function_->hasBlock(currentBlock)) {
     const auto& ops = function_->block(currentBlock).ops;
     bool storeSeenAfter = false;
+    bool callSeenAfter = false;
     for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
       const il::Op& op = function_->op(*it);
-      if (op.code == il::OpCode::Store || op.code == il::OpCode::Call) {
+      if (op.code == il::OpCode::Call) {
+        callSeenAfter = true;
         storeSeenAfter = true;
-      } else if (!storeSeenAfter && op.code == il::OpCode::Load && op.definesValue()) {
-        reloadableLoads.insert(op.result.index());
+      } else if (op.code == il::OpCode::Store) {
+        storeSeenAfter = true;
+      } else if (op.code == il::OpCode::Load && op.definesValue()) {
+        if (!storeSeenAfter) {
+          reloadableLoads.insert(op.result.index());
+        } else if (!callSeenAfter) {
+          imageOnlyReloadableLoads.insert(op.result.index());
+        }
       }
     }
   }
 
   const auto rawGroups = collectSelectCondGroups(
       *function_, id,
-      [&](il::ValueId vid) { return reloadableLoads.contains(vid.index()); }, 8);
+      [&](il::ValueId vid) {
+        return reloadableLoads.contains(vid.index()) ||
+               imageOnlyReloadableLoads.contains(vid.index());
+      },
+      8);
   std::vector<SelectCondGroup> activeGroups;
   for (const SelectCondGroup& grp : rawGroups) {
     const SymValueSet curVal = eval(grp.primary);
@@ -513,6 +564,7 @@ SymValueSet PathState::evalCorrelated(il::ExprId id, il::BlockId currentBlock) {
   for (std::size_t mask = 0; mask < combos; ++mask) {
     OverrideEnv env;
     env.reloadableLoads = reloadableLoads;
+    env.imageOnlyReloadableLoads = imageOnlyReloadableLoads;
     for (std::size_t bitIdx = 0; bitIdx < activeGroups.size(); ++bitIdx) {
       const uint64_t bit = (mask >> bitIdx) & 1ULL;
       env.memo[activeGroups[bitIdx].primary.index()] = SymValueSet::one(bit);

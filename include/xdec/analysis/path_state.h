@@ -125,6 +125,7 @@ class PathState {
   struct OverrideEnv {
     std::unordered_map<uint32_t, SymValueSet> memo;
     std::unordered_set<uint32_t> reloadableLoads;
+    std::unordered_set<uint32_t> imageOnlyReloadableLoads;
   };
   OverrideEnv* overrideEnv_ = nullptr;
 };
