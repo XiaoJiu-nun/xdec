@@ -359,17 +359,21 @@ bool eliminateDeadStackSlotCycles(il::Function& function) {
         }
       } else {
         // Any other op (Call, Intrinsic, Phi, Return, etc.) taking a
-        // stack-derived address conservatively escapes the local frame.
+        // stack-derived address conservatively escapes the local frame so
+        // downstream derived pointers (e.g. `phi(sp-0x10, sp-0x20) + 8`) can
+        // never alias a slot we delete.
         for (const il::ExprId e : operands) {
           if (exprReferencesReg(function, e, spReg)) {
+            if (op.code == il::OpCode::Call || op.code == il::OpCode::Intrinsic ||
+                op.code == il::OpCode::Return || op.code == il::OpCode::Phi) {
+              wholeStackEscaped = true;
+              break;
+            }
             if (auto off = matchLocalStackOffset(function, e, spReg); off) {
               if (*off < 0) {
                 slots[*off].escaped = true;
               }
-            }
-            // Calls/Intrinsics/Branches receiving a stack address escape it.
-            if (op.code == il::OpCode::Call || op.code == il::OpCode::Intrinsic ||
-                op.code == il::OpCode::Return) {
+            } else {
               wholeStackEscaped = true;
               break;
             }

@@ -126,6 +126,46 @@ TEST_CASE("BinaryImage overlay patches override bytes and mark immutability",
   CHECK(*after == 0x4433bbaaULL);
   CHECK(img->isImmutable(0x2000, 4));
   CHECK_FALSE(img->isImmutable(0x2000, 8));
+
+  // Overlay on executable code must cause codeView() to fail so callers do not
+  // silently decode stale pre-decryption bytes; read() must return new bytes.
+  REQUIRE(img->codeView(0x1000, 4));
+  xdec::binary::MemoryOverlayPatch codePatch;
+  codePatch.va = 0x1000;
+  codePatch.bytes = {std::byte{0x1f}, std::byte{0x20}, std::byte{0x03}, std::byte{0xd5}};
+  img->applyOverlayPatches(std::array{codePatch});
+  CHECK_FALSE(img->codeView(0x1000, 4));
+  auto patchedWord = img->readUnsigned(0x1000, 4);
+  REQUIRE(patchedWord);
+  CHECK(*patchedWord == 0xd503201fULL);
+}
+
+TEST_CASE("XdecEmulator::run preserves pre-existing dirty ranges across runs",
+          "[exec][emulator]") {
+  const auto code = encodeWords({0xd65f03c0u});  // ret
+  std::vector<std::byte> data(64, std::byte{0});
+  auto img = makeSyntheticArm64Image(0x1000, code, 0x2000, data);
+
+  auto emu = xdec::exec::createEmulator("xdec", arm64Engine());
+  REQUIRE(emu);
+  REQUIRE((*emu)->seedImage(*img));
+  (*emu)->clearDirty();
+
+  const std::array<std::byte, 4> marker = {
+      std::byte{0xde}, std::byte{0xad}, std::byte{0xbe}, std::byte{0xef}};
+  REQUIRE((*emu)->writeMem(0x2000, marker));
+  (*emu)->setPc(0x1000);
+  xdec::exec::EmulatorRunConfig cfg;
+  cfg.maxInstructions = 16;
+  const auto rr = (*emu)->run(cfg);
+  CHECK(rr.stop == xdec::exec::EmulatorStop::Returned);
+  bool foundMarker = false;
+  for (const auto& r : rr.dirtyRanges) {
+    if (r.address <= 0x2000 && r.address + r.size >= 0x2004) {
+      foundMarker = true;
+    }
+  }
+  CHECK(foundMarker);
 }
 
 TEST_CASE("emulateInitToOverlay decrypts .data string and ignores stack writes",
@@ -289,6 +329,23 @@ TEST_CASE("probeVmHandlerEmulated classifies RegMove and RegConst handlers",
     REQUIRE(res->recognized);
     CHECK(res->kind == xdec::exec::VmEmuOpKind::RegConst);
     CHECK(res->constValue == 0x1234ULL);
+  }
+
+  // Handler 3 at 0x1000: RegFile[A] = 0 (must never false-match shift/div binop)
+  const auto zeroCode = encodeWords({
+      0xf9400a60u,  // ldr  x0, [x19, #0x10]
+      0xb9402261u,  // ldr  w1, [x19, #0x20]
+      0x12001c22u,  // and  w2, w1, #0xff
+      0xf822781fu,  // str  xzr, [x0, x2, lsl #3]
+      0xd65f03c0u,  // ret
+  });
+  {
+    auto img = makeSyntheticArm64Image(0x1000, zeroCode, 0x2000, data);
+    auto res = xdec::exec::probeVmHandlerEmulated(*img, arm64Engine(), 0x1000, spec);
+    REQUIRE(res);
+    REQUIRE(res->recognized);
+    CHECK(res->kind == xdec::exec::VmEmuOpKind::RegConst);
+    CHECK(res->constValue == 0ULL);
   }
 }
 

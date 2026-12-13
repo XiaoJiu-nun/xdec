@@ -34,6 +34,61 @@ std::string_view toString(EmulatorStop stop) noexcept {
 
 namespace {
 
+constexpr uint64_t kSyntheticTlsBase = 0x7ffd00000000ULL;
+
+/// Resolves an imported symbol name at `target`, including standard AArch64
+/// ELF PLT stubs (`[bti c]; adrp x16, #page; ldr x17, [x16, #off]; ...`).
+std::string_view resolveImportNameAtTarget(const binary::BinaryImage& image,
+                                           uint64_t target) {
+  if (auto imp = image.importNameAt(target); imp) {
+    return *imp;
+  }
+  if (const auto* sym = image.symbolAt(target); sym != nullptr && !sym->name.empty()) {
+    return sym->name;
+  }
+  if (image.arch() == Arch::AArch64 && image.isExecutable(target)) {
+    std::byte buf[16]{};
+    if (image.read(target, buf)) {
+      auto rd32 = [&](std::size_t off) -> uint32_t {
+        return static_cast<uint32_t>(std::to_integer<uint8_t>(buf[off])) |
+               (static_cast<uint32_t>(std::to_integer<uint8_t>(buf[off + 1])) << 8) |
+               (static_cast<uint32_t>(std::to_integer<uint8_t>(buf[off + 2])) << 16) |
+               (static_cast<uint32_t>(std::to_integer<uint8_t>(buf[off + 3])) << 24);
+      };
+      std::size_t off = 0;
+      uint32_t w0 = rd32(0);
+      // Skip optional `bti c` (0xd503245f).
+      if (w0 == 0xd503245fu) {
+        off = 4;
+        w0 = rd32(4);
+      }
+      const uint32_t w1 = rd32(off + 4);
+      // ADRP Xd, #imm: (w0 & 0x9f000000) == 0x90000000
+      // LDR Xt, [Xn, #pimm*8]: (w1 & 0xffc00000) == 0xf9400000
+      if ((w0 & 0x9f000000u) == 0x90000000u &&
+          (w1 & 0xffc00000u) == 0xf9400000u) {
+        const uint32_t adrpRd = w0 & 0x1fu;
+        const uint32_t ldrRn = (w1 >> 5) & 0x1fu;
+        if (adrpRd == ldrRn) {
+          const uint32_t immlo = (w0 >> 29) & 0x3u;
+          const uint32_t immhi = (w0 >> 5) & 0x7ffffu;
+          int64_t imm21 = static_cast<int64_t>((immhi << 2) | immlo);
+          if (imm21 & (1LL << 20)) imm21 -= (1LL << 21);
+          const uint64_t adrpPc = (target + off) & ~0xfffULL;
+          const uint64_t page = static_cast<uint64_t>(
+              static_cast<int64_t>(adrpPc) + (imm21 << 12));
+          const uint64_t ldrOff = static_cast<uint64_t>((w1 >> 10) & 0xfffu) * 8ULL;
+          const uint64_t gotVa = page + ldrOff;
+          if (auto imp = image.importNameAt(gotVa); imp) {
+            return *imp;
+          }
+        }
+      }
+    }
+  }
+  return {};
+}
+
 class XdecBoundaryHandler final : public IExternalHandler {
  public:
   XdecBoundaryHandler(const EmulatorRunConfig& config,
@@ -62,13 +117,8 @@ class XdecBoundaryHandler final : public IExternalHandler {
         return resp;
       }
       if (!config_.stopOnCall && config_.enableLibcStubs && image_ != nullptr) {
-        std::string_view symName;
-        if (auto imp = image_->importNameAt(request.target); imp) {
-          symName = *imp;
-        } else if (const auto* sym = image_->symbolAt(request.target);
-                   sym != nullptr) {
-          symName = sym->name;
-        }
+        const std::string_view symName =
+            resolveImportNameAtTarget(*image_, request.target);
         if (!symName.empty()) {
           const auto x0Id = state.registers().find("x0");
           auto setX0 = [&](uint64_t v) {
@@ -185,7 +235,21 @@ std::mutex& registryMutex() {
 }  // namespace
 
 XdecEmulator::XdecEmulator(const spec::SpecEngine& engine)
-    : engine_(&engine), state_(engine.program().registers, 0) {}
+    : engine_(&engine), state_(engine.program().registers, 0) {
+  // Pre-map a synthetic TLS page once at construction so Android/Linux AArch64
+  // stack-canary prologues (`mrs xN, tpidr_el0; ldr xN, [xN, #0x28]`) work out
+  // of the box without ever touching dirtyRanges() inside run().
+  if (auto mapped = memory_.map(kSyntheticTlsBase, 0x1000,
+                                MemoryPermission::Read | MemoryPermission::Write);
+      mapped) {
+    static constexpr std::byte kCanary[8] = {
+        std::byte{0x44}, std::byte{0x33}, std::byte{0x22}, std::byte{0x11},
+        std::byte{0xcc}, std::byte{0xaa}, std::byte{0x55}, std::byte{0x00},
+    };
+    (void)memory_.writeBytes(kSyntheticTlsBase + 0x28, kCanary);
+    memory_.clearDirty();
+  }
+}
 
 Result<void> XdecEmulator::map(uint64_t address, uint64_t size,
                                MemoryPermission permissions) {
@@ -235,21 +299,6 @@ EmulatorRunResult XdecEmulator::run(const EmulatorRunConfig& config) {
       config.maxInstructions == 0 ? 100000 : config.maxInstructions;
   opts.externalDirtyRanges = false;
   opts.blockCache = config.sharedBlockCache;
-  // Provide a synthetic mapped TLS page so Android/Linux AArch64 stack-canary
-  // prologues (`mrs xN, tpidr_el0; ldr xN, [xN, #0x28]`) execute seamlessly.
-  constexpr uint64_t kSyntheticTlsBase = 0x7ffd00000000ULL;
-  if (!memory_.mapped(kSyntheticTlsBase, 0x1000)) {
-    if (auto mapped = memory_.map(kSyntheticTlsBase, 0x1000,
-                                  MemoryPermission::Read | MemoryPermission::Write);
-        mapped) {
-      static constexpr std::byte kCanary[8] = {
-          std::byte{0x44}, std::byte{0x33}, std::byte{0x22}, std::byte{0x11},
-          std::byte{0xcc}, std::byte{0xaa}, std::byte{0x55}, std::byte{0x00},
-      };
-      (void)memory_.writeBytes(kSyntheticTlsBase + 0x28, kCanary);
-      memory_.clearDirty();
-    }
-  }
   opts.tlsBase = kSyntheticTlsBase;
   opts.trace.disassembly = false;
   opts.trace.registerDeltas = false;

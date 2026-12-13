@@ -560,6 +560,20 @@ Result<std::string> BinaryImage::readCString(uint64_t va, std::size_t maxLength)
 }
 
 Result<std::span<const std::byte>> BinaryImage::codeView(uint64_t va, uint64_t size) const {
+  if (!overlayPatches_.empty() && size > 0 && va + size >= va) {
+    const uint64_t end = va + size;
+    auto it = std::lower_bound(
+        overlayPatches_.begin(), overlayPatches_.end(), va,
+        [](const MemoryOverlayPatch& p, uint64_t addr) {
+          return p.va + p.bytes.size() <= addr;
+        });
+    if (it != overlayPatches_.end() && it->va < end) {
+      return err(Diag{DiagCode::OutOfRange,
+                      std::format("code range 0x{:x}+0x{:x} is modified by a runtime overlay; use read()",
+                                  va, size)}
+                     .at(va));
+    }
+  }
   const std::span<const std::byte> view = contents_.memory.directView(va, size);
   if (view.empty()) {
     if (!contents_.memory.isMapped(va)) {

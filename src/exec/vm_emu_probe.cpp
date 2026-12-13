@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <utility>
@@ -29,12 +31,26 @@ struct TestVector {
   uint64_t b;
 };
 
-// Three non-overflowing, non-zero-divisor vectors chosen so every standard
-// binary and unary operation yields a unique triple of outputs.
+// Three small (< 64), non-overflowing, non-zero-divisor vectors chosen so
+// every standard binary (including shift-clamping VMs where shift >= 64
+// returns 0) and unary operation yields a non-constant, unique triple.
 constexpr std::array<TestVector, 3> kVectors = {{
-    {0x130ULL, 0x03ULL},
-    {0x290ULL, 0x05ULL},
-    {0x1b4ULL, 0x06ULL},
+    {0x29ULL, 0x03ULL},
+    {0x35ULL, 0x05ULL},
+    {0x1eULL, 0x02ULL},
+}};
+
+struct FloatTestVector {
+  double a;
+  double b;
+};
+
+// Three exact dyadic IEEE-754 double vectors so fadd/fsub/fmul/fdiv/fneg
+// yield distinct, finite, non-constant triples.
+constexpr std::array<FloatTestVector, 3> kFloatVectors = {{
+    {6.0, 2.0},
+    {10.0, 4.0},
+    {15.0, 3.0},
 }};
 
 void encodeU64LE(uint64_t v, std::byte out[8]) noexcept {
@@ -67,12 +83,22 @@ bool matchAll3(const std::array<uint64_t, 3>& y,
 
 std::optional<VmEmuProbeResult> classifyOutputs(
     const std::array<uint64_t, 3>& y, bool mask32) {
+  // A constant output across all 3 distinct input vectors (e.g. `{0, 0, 0}`
+  // from reading unseeded scratch memory) must never match a binary/unary/move
+  // operation; constant writes are handled separately by the caller.
+  const uint64_t y0 = mask32 ? (y[0] & 0xffffffffULL) : y[0];
+  const uint64_t y1 = mask32 ? (y[1] & 0xffffffffULL) : y[1];
+  const uint64_t y2 = mask32 ? (y[2] & 0xffffffffULL) : y[2];
+  if (y0 == y1 && y1 == y2) {
+    return std::nullopt;
+  }
+
   struct BinSpec {
     il::ExprOp op;
     const char* name;
     uint64_t (*fn)(uint64_t, uint64_t);
   };
-  static constexpr std::array<BinSpec, 10> kBinOps = {{
+  static constexpr std::array<BinSpec, 13> kBinOps = {{
       {il::ExprOp::Add, "add", [](uint64_t a, uint64_t b) { return a + b; }},
       {il::ExprOp::Sub, "sub", [](uint64_t a, uint64_t b) { return a - b; }},
       {il::ExprOp::Sub, "sub-rev", [](uint64_t a, uint64_t b) { return b - a; }},
@@ -82,10 +108,16 @@ std::optional<VmEmuProbeResult> classifyOutputs(
       {il::ExprOp::Or, "or", [](uint64_t a, uint64_t b) { return a | b; }},
       {il::ExprOp::Shl, "shl",
        [](uint64_t a, uint64_t b) { return a << (b & 63u); }},
+      {il::ExprOp::Shl, "shl-rev",
+       [](uint64_t a, uint64_t b) { return b << (a & 63u); }},
       {il::ExprOp::ShrU, "shr",
        [](uint64_t a, uint64_t b) { return a >> (b & 63u); }},
+      {il::ExprOp::ShrU, "shr-rev",
+       [](uint64_t a, uint64_t b) { return b >> (a & 63u); }},
       {il::ExprOp::DivU, "divu",
        [](uint64_t a, uint64_t b) { return b ? a / b : 0ULL; }},
+      {il::ExprOp::DivU, "divu-rev",
+       [](uint64_t a, uint64_t b) { return a ? b / a : 0ULL; }},
   }};
 
   for (const BinSpec& bs : kBinOps) {
@@ -139,6 +171,81 @@ std::optional<VmEmuProbeResult> classifyOutputs(
   return std::nullopt;
 }
 
+std::optional<VmEmuProbeResult> classifyFloatOutputs(
+    const std::array<uint64_t, 3>& rawY,
+    const std::array<FloatTestVector, 3>& vecs,
+    const char* suffix) {
+  std::array<double, 3> y{};
+  for (std::size_t i = 0; i < 3; ++i) {
+    y[i] = std::bit_cast<double>(rawY[i]);
+    if (!std::isfinite(y[i])) {
+      return std::nullopt;
+    }
+  }
+  if (y[0] == y[1] && y[1] == y[2]) {
+    return std::nullopt;
+  }
+
+  auto approxEq = [](double actual, double expected) noexcept {
+    const double diff = std::abs(actual - expected);
+    const double scale = std::max(1.0, std::abs(expected));
+    return diff <= 1e-9 * scale;
+  };
+
+  struct FBinSpec {
+    il::ExprOp op;
+    const char* name;
+    double (*fn)(double, double);
+  };
+  static constexpr std::array<FBinSpec, 6> kFBinOps = {{
+      {il::ExprOp::FAdd, "fadd", [](double a, double b) { return a + b; }},
+      {il::ExprOp::FSub, "fsub", [](double a, double b) { return a - b; }},
+      {il::ExprOp::FSub, "fsub-rev", [](double a, double b) { return b - a; }},
+      {il::ExprOp::FMul, "fmul", [](double a, double b) { return a * b; }},
+      {il::ExprOp::FDiv, "fdiv", [](double a, double b) { return a / b; }},
+      {il::ExprOp::FDiv, "fdiv-rev", [](double a, double b) { return b / a; }},
+  }};
+
+  for (const FBinSpec& bs : kFBinOps) {
+    bool ok = true;
+    for (std::size_t i = 0; i < 3; ++i) {
+      if (!approxEq(y[i], bs.fn(vecs[i].a, vecs[i].b))) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      VmEmuProbeResult r;
+      r.recognized = true;
+      r.kind = VmEmuOpKind::RegBinOp;
+      r.exprOp = bs.op;
+      r.confidence = 94;
+      r.detail = std::format("emulated 3/3 match: {} ({})", bs.name, suffix);
+      return r;
+    }
+  }
+
+  // Float unary negation.
+  auto matchFNeg = [&](bool useB) {
+    for (std::size_t i = 0; i < 3; ++i) {
+      const double expected = -(useB ? vecs[i].b : vecs[i].a);
+      if (!approxEq(y[i], expected)) return false;
+    }
+    return true;
+  };
+  if (matchFNeg(false) || matchFNeg(true)) {
+    VmEmuProbeResult r;
+    r.recognized = true;
+    r.kind = VmEmuOpKind::RegUnaryOp;
+    r.exprOp = il::ExprOp::FNeg;
+    r.confidence = 90;
+    r.detail = std::format("emulated 3/3 match: fneg ({})", suffix);
+    return r;
+  }
+
+  return std::nullopt;
+}
+
 uint64_t buildSyntheticInsnWord(const VmEmuProbeSpec& spec,
                                 std::span<const uint64_t> fieldValues) noexcept {
   uint64_t word = spec.insnWordBase;
@@ -181,6 +288,10 @@ Result<VmEmuProbeResult> probeVmHandlerEmulated(
       ((kRegSlots * slotScale) + 0xfffULL) & ~0xfffULL;
   const uint64_t kVpcBufBase = kRegFileBase + kRegFileSize + 0x10000ULL;
   constexpr uint64_t kVpcBufSize = 0x2000ULL;
+  const uint64_t kAuxBufBase = kVpcBufBase + kVpcBufSize + 0x10000ULL;
+  constexpr uint64_t kAuxBufStride = 0x1000ULL;
+  const std::size_t auxCount =
+      std::min<std::size_t>(spec.extraCtxPointerOffsets.size(), 128);
 
   // Reuse caller-supplied emulator or create a single instance for all vectors.
   std::unique_ptr<IEmulator> ownedEmu;
@@ -199,6 +310,10 @@ Result<VmEmuProbeResult> probeVmHandlerEmulated(
                          MemoryPermission::Read | MemoryPermission::Write));
   XDEC_TRY_VOID(emu->map(kVpcBufBase, kVpcBufSize,
                          MemoryPermission::Read | MemoryPermission::Write));
+  if (auxCount > 0) {
+    XDEC_TRY_VOID(emu->map(kAuxBufBase, auxCount * kAuxBufStride,
+                           MemoryPermission::Read | MemoryPermission::Write));
+  }
 
   auto resetScratchAndDirty = [&]() {
     // Roll back any writes to the loaded image and zero out touched scratch bytes.
@@ -214,9 +329,12 @@ Result<VmEmuProbeResult> probeVmHandlerEmulated(
         (void)emu->writeMem(d.address, zeros);
       }
     }
-    // Reset architectural GPRs so previous vector runs never leak state.
+    // Reset architectural GPRs and scalar FP regs so previous runs never leak state.
     for (unsigned r = 0; r <= 30; ++r) {
       (void)emu->writeReg("x" + std::to_string(r), 0);
+    }
+    for (unsigned r = 0; r <= 31; ++r) {
+      (void)emu->writeReg("d" + std::to_string(r), 0);
     }
     (void)emu->writeReg("nzcv", 0);
     emu->clearDirty();
@@ -240,145 +358,242 @@ Result<VmEmuProbeResult> probeVmHandlerEmulated(
     uint64_t srcASlot;
     uint64_t srcBSlot;
   };
-  constexpr std::array<RoleLayout, 2> kLayouts = {{
+  constexpr std::array<RoleLayout, 3> kLayouts = {{
       {1, 2, 3},
+      {1, 3, 2},
       {3, 1, 2},
   }};
-  const std::size_t layoutCount = spec.operandFields.size() >= 2 ? 2 : 1;
+  const std::size_t layoutCount = spec.operandFields.size() >= 2 ? 3 : 1;
+
+  struct ProbePass {
+    bool isFloat;
+    bool seedAuxConstPool;
+  };
+  std::vector<ProbePass> passes;
+  passes.push_back({false, false});
+  if (auxCount > 0) {
+    passes.push_back({false, true});
+  }
+  passes.push_back({true, false});
+  if (auxCount > 0) {
+    passes.push_back({true, true});
+  }
+
+  const std::array<FloatTestVector, 3> intAsFloatVecs = {{
+      {static_cast<double>(kVectors[0].a), static_cast<double>(kVectors[0].b)},
+      {static_cast<double>(kVectors[1].a), static_cast<double>(kVectors[1].b)},
+      {static_cast<double>(kVectors[2].a), static_cast<double>(kVectors[2].b)},
+  }};
 
   VmEmuProbeResult best;
   uint64_t totalInsns = 0;
 
-  for (const auto& tagOpt : tagPasses) {
-    for (std::size_t li = 0; li < layoutCount; ++li) {
-      const RoleLayout& layout = kLayouts[li];
-      std::array<uint64_t, 3> dstOutputs{};
-      bool allRan = true;
+  for (const ProbePass& pass : passes) {
+    const std::size_t passLayouts =
+        pass.seedAuxConstPool ? std::min<std::size_t>(layoutCount, 2) : layoutCount;
+    for (const auto& tagOpt : tagPasses) {
+      for (std::size_t li = 0; li < passLayouts; ++li) {
+        const RoleLayout& layout = kLayouts[li];
+        std::array<uint64_t, 3> dstOutputs{};
+        bool allRan = true;
 
-      for (std::size_t vi = 0; vi < kVectors.size(); ++vi) {
-        resetScratchAndDirty();
+        for (std::size_t vi = 0; vi < kVectors.size(); ++vi) {
+          resetScratchAndDirty();
 
-        const uint64_t spVal =
-            (spec.ctxBaseRegName == "sp") ? kCtxBase : (kStackBase + kStackSize - 0x100);
-        XDEC_TRY_VOID(emu->writeReg("sp", spVal));
-        XDEC_TRY_VOID(emu->writeReg("x30", kReturnSentinel));
-        XDEC_TRY_VOID(emu->writeReg("x29", spVal));
-        if (!spec.ctxBaseRegName.empty() && spec.ctxBaseRegName != "sp") {
-          XDEC_TRY_VOID(emu->writeReg(spec.ctxBaseRegName, kCtxBase));
-        }
+          const uint64_t vecA =
+              pass.isFloat ? std::bit_cast<uint64_t>(kFloatVectors[vi].a)
+                           : kVectors[vi].a;
+          const uint64_t vecB =
+              pass.isFloat ? std::bit_cast<uint64_t>(kFloatVectors[vi].b)
+                           : kVectors[vi].b;
 
-        uint64_t effectiveRegFileBase = kRegFileBase;
-        if (spec.regFileMode == VmEmuRegFileMode::IndirectFromCtx) {
-          std::byte ptrBytes[8];
-          encodeU64LE(kRegFileBase, ptrBytes);
-          XDEC_TRY_VOID(emu->writeMem(
-              static_cast<uint64_t>(static_cast<int64_t>(kCtxBase) + spec.regFileOffset),
-              ptrBytes));
-        } else if (spec.regFileMode == VmEmuRegFileMode::DirectRegister &&
-                   !spec.regFileRegName.empty()) {
-          XDEC_TRY_VOID(emu->writeReg(spec.regFileRegName, kRegFileBase));
-        } else if (spec.regFileMode == VmEmuRegFileMode::InlineInCtx) {
-          effectiveRegFileBase = static_cast<uint64_t>(
-              static_cast<int64_t>(kCtxBase) + spec.regFileOffset);
-        }
-
-        if (spec.vpcOffset.has_value()) {
-          std::byte vpcPtr[8];
-          encodeU64LE(kVpcBufBase + 0x100, vpcPtr);
-          XDEC_TRY_VOID(emu->writeMem(
-              static_cast<uint64_t>(static_cast<int64_t>(kCtxBase) + *spec.vpcOffset),
-              vpcPtr));
-        }
-
-        // Populate synthetic instruction word if the VM reads operands from one.
-        if (spec.insnWordOffset.has_value()) {
-          const std::array<uint64_t, 3> fvals = {1, 2, 3};
-          const uint64_t word = buildSyntheticInsnWord(spec, fvals);
-          std::byte wBytes[8];
-          encodeU64LE(word, wBytes);
-          // Write 4 bytes for 32-bit VM instruction word.
-          XDEC_TRY_VOID(emu->writeMem(
-              static_cast<uint64_t>(static_cast<int64_t>(kCtxBase) + *spec.insnWordOffset),
-              std::span<const std::byte>{wBytes, 4}));
-        }
-
-        auto writeSlot = [&](uint64_t slotIdx, uint64_t val) -> Result<void> {
-          const uint64_t slotAddr =
-              effectiveRegFileBase + slotIdx * slotScale;
-          std::byte vBytes[8];
-          encodeU64LE(val, vBytes);
-          XDEC_TRY_VOID(emu->writeMem(slotAddr + spec.regSlotValueOffset, vBytes));
-          if (tagOpt.has_value() && spec.slotTagOffset.has_value() &&
-              *spec.slotTagOffset < slotScale) {
-            std::byte tagByte = static_cast<std::byte>(*tagOpt);
-            XDEC_TRY_VOID(emu->writeMem(slotAddr + *spec.slotTagOffset,
-                                        std::span<const std::byte>{&tagByte, 1}));
+          const uint64_t spVal =
+              (spec.ctxBaseRegName == "sp") ? kCtxBase : (kStackBase + kStackSize - 0x100);
+          XDEC_TRY_VOID(emu->writeReg("sp", spVal));
+          XDEC_TRY_VOID(emu->writeReg("x30", kReturnSentinel));
+          XDEC_TRY_VOID(emu->writeReg("x29", spVal));
+          if (!spec.ctxBaseRegName.empty() && spec.ctxBaseRegName != "sp") {
+            XDEC_TRY_VOID(emu->writeReg(spec.ctxBaseRegName, kCtxBase));
           }
-          return ok();
+
+          uint64_t effectiveRegFileBase = kRegFileBase;
+          if (spec.regFileMode == VmEmuRegFileMode::IndirectFromCtx) {
+            std::byte ptrBytes[8];
+            encodeU64LE(kRegFileBase, ptrBytes);
+            XDEC_TRY_VOID(emu->writeMem(
+                static_cast<uint64_t>(static_cast<int64_t>(kCtxBase) + spec.regFileOffset),
+                ptrBytes));
+          } else if (spec.regFileMode == VmEmuRegFileMode::DirectRegister &&
+                     !spec.regFileRegName.empty()) {
+            XDEC_TRY_VOID(emu->writeReg(spec.regFileRegName, kRegFileBase));
+          } else if (spec.regFileMode == VmEmuRegFileMode::InlineInCtx) {
+            effectiveRegFileBase = static_cast<uint64_t>(
+                static_cast<int64_t>(kCtxBase) + spec.regFileOffset);
+          }
+
+          if (spec.vpcOffset.has_value()) {
+            std::byte vpcPtr[8];
+            encodeU64LE(kVpcBufBase + 0x100, vpcPtr);
+            XDEC_TRY_VOID(emu->writeMem(
+                static_cast<uint64_t>(static_cast<int64_t>(kCtxBase) + *spec.vpcOffset),
+                vpcPtr));
+          }
+
+          auto writeTaggedSlot = [&](uint64_t baseAddr, uint64_t slotIdx,
+                                     uint64_t val) -> Result<void> {
+            const uint64_t slotAddr = baseAddr + slotIdx * slotScale;
+            std::byte vBytes[8];
+            encodeU64LE(val, vBytes);
+            XDEC_TRY_VOID(emu->writeMem(slotAddr + spec.regSlotValueOffset, vBytes));
+            if (tagOpt.has_value() && spec.slotTagOffset.has_value() &&
+                *spec.slotTagOffset < slotScale) {
+              std::byte tagByte = static_cast<std::byte>(*tagOpt);
+              XDEC_TRY_VOID(emu->writeMem(slotAddr + *spec.slotTagOffset,
+                                          std::span<const std::byte>{&tagByte, 1}));
+            }
+            return ok();
+          };
+
+          for (std::size_t ai = 0; ai < auxCount; ++ai) {
+            const int64_t off = spec.extraCtxPointerOffsets[ai];
+            if (off < 0 || static_cast<uint64_t>(off) + 8 > kCtxSize) continue;
+            if (spec.regFileMode == VmEmuRegFileMode::IndirectFromCtx &&
+                off == spec.regFileOffset) continue;
+            if (spec.vpcOffset.has_value() && off == *spec.vpcOffset) continue;
+            if (spec.insnWordOffset.has_value() && off == *spec.insnWordOffset) continue;
+            const uint64_t auxBase = kAuxBufBase + ai * kAuxBufStride + 0x100;
+            std::byte auxPtr[8];
+            encodeU64LE(auxBase, auxPtr);
+            XDEC_TRY_VOID(emu->writeMem(
+                static_cast<uint64_t>(static_cast<int64_t>(kCtxBase) + off),
+                auxPtr));
+            // Seed a valid 2nd-level RW target at `*(auxBase)` so dynamic-alloca
+            // local pointer slots (`*(*(ctx + off))`) never dereference NULL/0x0.
+            const uint64_t auxLevel2 = auxBase + 0x400;
+            std::byte l2Ptr[8];
+            encodeU64LE(auxLevel2, l2Ptr);
+            XDEC_TRY_VOID(emu->writeMem(auxBase, l2Ptr));
+            if (pass.seedAuxConstPool) {
+              // Seed candidate constant-pool entries (slots 1..3) at both
+              // direct (`*(ctx+off)`) and 2nd-level (`*(*(ctx+off))`) bases
+              // so `R[A] = R[B] op ConstPool[C]` handlers execute their fast path.
+              for (uint64_t cSlot = 1; cSlot <= 3; ++cSlot) {
+                XDEC_TRY_VOID(writeTaggedSlot(auxBase, cSlot, vecB));
+                XDEC_TRY_VOID(writeTaggedSlot(auxLevel2, cSlot, vecB));
+              }
+            }
+          }
+
+          // Populate synthetic instruction word if the VM reads operands from one.
+          if (spec.insnWordOffset.has_value()) {
+            const std::array<uint64_t, 3> fvals = {1, 2, 3};
+            const uint64_t word = buildSyntheticInsnWord(spec, fvals);
+            std::byte wBytes[8];
+            encodeU64LE(word, wBytes);
+            // Write 4 bytes for 32-bit VM instruction word.
+            XDEC_TRY_VOID(emu->writeMem(
+                static_cast<uint64_t>(static_cast<int64_t>(kCtxBase) + *spec.insnWordOffset),
+                std::span<const std::byte>{wBytes, 4}));
+          }
+
+          XDEC_TRY_VOID(writeTaggedSlot(effectiveRegFileBase, layout.dstSlot, kSentinel));
+          XDEC_TRY_VOID(writeTaggedSlot(effectiveRegFileBase, layout.srcASlot, vecA));
+          XDEC_TRY_VOID(writeTaggedSlot(effectiveRegFileBase, layout.srcBSlot, vecB));
+
+          emu->clearDirty();
+          emu->setPc(handlerVa);
+
+          EmulatorRunConfig runCfg;
+          runCfg.maxInstructions = spec.maxInstructions;
+          runCfg.stopAddresses = spec.stopAddresses;
+          runCfg.stopAddresses.insert(kReturnSentinel);
+          runCfg.stopOnCall = spec.stopOnCall;
+          runCfg.followInImageCalls = !spec.stopOnCall;
+          runCfg.sharedBlockCache = spec.sharedBlockCache;
+
+          const EmulatorRunResult rr = emu->run(runCfg);
+          totalInsns += rr.instructions;
+          if (best.detail.empty()) {
+            best.detail = std::format("last stop={} pc=0x{:x} ({})",
+                                      toString(rr.stop), rr.pc, rr.detail);
+          }
+
+          std::byte outBytes[8]{};
+          const uint64_t dstAddr =
+              effectiveRegFileBase + layout.dstSlot * slotScale +
+              spec.regSlotValueOffset;
+          if (auto r = emu->readMem(dstAddr, outBytes); !r) {
+            allRan = false;
+            break;
+          }
+          dstOutputs[vi] = decodeU64LE(outBytes);
+          // Fast bailout: if vector 0 faulted without touching dst, skip vectors 1..2.
+          if (vi == 0 && rr.stop == EmulatorStop::Fault &&
+              dstOutputs[0] == kSentinel) {
+            allRan = false;
+            break;
+          }
+        }
+
+        if (!allRan) continue;
+
+        // Ignore if destination slot was untouched across all 3 runs.
+        if (dstOutputs[0] == kSentinel && dstOutputs[1] == kSentinel &&
+            dstOutputs[2] == kSentinel) {
+          continue;
+        }
+
+        const char* poolSuffix = pass.seedAuxConstPool ? "+constpool" : "";
+        if (!pass.isFloat) {
+          if (auto matched = classifyOutputs(dstOutputs, false); matched) {
+            matched->instructionsExecuted = totalInsns;
+            if (pass.seedAuxConstPool) matched->detail += " [constpool]";
+            return *matched;
+          }
+          if (auto matched = classifyOutputs(dstOutputs, true); matched) {
+            matched->instructionsExecuted = totalInsns;
+            if (pass.seedAuxConstPool) matched->detail += " [constpool]";
+            return *matched;
+          }
+          // Integer inputs producing an IEEE-754 double result (e.g. float div).
+          if (auto matched = classifyFloatOutputs(
+                  dstOutputs, intAsFloatVecs,
+                  pass.seedAuxConstPool ? "int->f64, constpool" : "int->f64");
+              matched) {
+            matched->instructionsExecuted = totalInsns;
+            return *matched;
+          }
+        } else {
+          if (auto matched = classifyFloatOutputs(
+                  dstOutputs, kFloatVectors,
+                  pass.seedAuxConstPool ? "f64, constpool" : "f64");
+              matched) {
+            matched->instructionsExecuted = totalInsns;
+            return *matched;
+          }
+        }
+
+        // Constant write: dst changed from sentinel to the exact same plausible
+        // constant across all 3 distinct input vectors (only from clean-aux int
+        // pass; reject random 64-bit bit patterns such as unmapped/ELF-header reads).
+        auto isPlausibleConst = [](uint64_t v) noexcept {
+          if (v <= 0xffffULL || v >= 0xffffffff80000000ULL) return true;
+          const double d = std::bit_cast<double>(v);
+          return std::isfinite(d) && std::abs(d) >= 1e-6 && std::abs(d) <= 1e12;
         };
-
-        XDEC_TRY_VOID(writeSlot(layout.dstSlot, kSentinel));
-        XDEC_TRY_VOID(writeSlot(layout.srcASlot, kVectors[vi].a));
-        XDEC_TRY_VOID(writeSlot(layout.srcBSlot, kVectors[vi].b));
-
-        emu->clearDirty();
-        emu->setPc(handlerVa);
-
-        EmulatorRunConfig runCfg;
-        runCfg.maxInstructions = spec.maxInstructions;
-        runCfg.stopAddresses = spec.stopAddresses;
-        runCfg.stopAddresses.insert(kReturnSentinel);
-        runCfg.stopOnCall = spec.stopOnCall;
-        runCfg.followInImageCalls = !spec.stopOnCall;
-        runCfg.sharedBlockCache = spec.sharedBlockCache;
-
-        const EmulatorRunResult rr = emu->run(runCfg);
-        totalInsns += rr.instructions;
-        if (best.detail.empty()) {
-          best.detail = std::format("last stop={} pc=0x{:x} ({})",
-                                    toString(rr.stop), rr.pc, rr.detail);
+        if (!pass.isFloat && !pass.seedAuxConstPool &&
+            dstOutputs[0] == dstOutputs[1] && dstOutputs[1] == dstOutputs[2] &&
+            dstOutputs[0] != kSentinel && isPlausibleConst(dstOutputs[0]) &&
+            !best.recognized) {
+          best.recognized = true;
+          best.kind = VmEmuOpKind::RegConst;
+          best.exprOp = il::ExprOp::Const;
+          best.constValue = dstOutputs[0];
+          best.confidence = 82;
+          best.instructionsExecuted = totalInsns;
+          best.detail = std::format("emulated 3/3 constant write{}: 0x{:x}",
+                                    poolSuffix, dstOutputs[0]);
         }
-
-        std::byte outBytes[8]{};
-        const uint64_t dstAddr =
-            effectiveRegFileBase + layout.dstSlot * slotScale +
-            spec.regSlotValueOffset;
-        if (auto r = emu->readMem(dstAddr, outBytes); !r) {
-          allRan = false;
-          break;
-        }
-        dstOutputs[vi] = decodeU64LE(outBytes);
-      }
-
-      if (!allRan) continue;
-
-      // Ignore if destination slot was untouched across all 3 runs.
-      if (dstOutputs[0] == kSentinel && dstOutputs[1] == kSentinel &&
-          dstOutputs[2] == kSentinel) {
-        continue;
-      }
-
-      if (auto matched = classifyOutputs(dstOutputs, false); matched) {
-        matched->instructionsExecuted = totalInsns;
-        return *matched;
-      }
-      if (auto matched = classifyOutputs(dstOutputs, true); matched) {
-        matched->instructionsExecuted = totalInsns;
-        return *matched;
-      }
-
-      // Constant write: dst changed from sentinel to the exact same constant
-      // across all 3 distinct input vectors.
-      if (dstOutputs[0] == dstOutputs[1] && dstOutputs[1] == dstOutputs[2] &&
-          dstOutputs[0] != kSentinel && !best.recognized) {
-        best.recognized = true;
-        best.kind = VmEmuOpKind::RegConst;
-        best.exprOp = il::ExprOp::Const;
-        best.constValue = dstOutputs[0];
-        best.confidence = 82;
-        best.instructionsExecuted = totalInsns;
-        best.detail = std::format("emulated 3/3 constant write: 0x{:x}",
-                                  dstOutputs[0]);
       }
     }
   }

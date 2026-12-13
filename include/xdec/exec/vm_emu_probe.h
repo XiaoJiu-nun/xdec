@@ -59,6 +59,11 @@ struct VmEmuProbeSpec {
   std::optional<int64_t> insnWordOffset;
   /// Optional offset of the virtual PC (`vPC`) pointer inside the context.
   std::optional<int64_t> vpcOffset;
+  /// Additional 64-bit pointer slots inside `ctxBase` that handlers dereference
+  /// (e.g. constant pool, upvalue table, VM thread state). Each is seeded with
+  /// an isolated zero-initialized RW scratch buffer so handlers do not fault on
+  /// null dereferences before writing back to the register file.
+  std::vector<int64_t> extraCtxPointerOffsets;
   /// Up to 3 operand bitfields extracted from the VM instruction word.
   std::vector<VmEmuBitfield> operandFields;
   /// Base instruction word bits (e.g. opcode bits) OR'd with synthetic operands.

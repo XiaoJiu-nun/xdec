@@ -55,12 +55,17 @@ std::optional<std::pair<int, bool>> mapArm64Register(std::string_view name) {
   if (lower == "nzcv") return std::pair{UC_ARM64_REG_NZCV, false};
   if (lower == "tpidr_el0") return std::pair{UC_ARM64_REG_TPIDR_EL0, false};
 
-  if (lower.size() >= 2 && (lower[0] == 'x' || lower[0] == 'w')) {
+  if (lower.size() >= 2 && (lower[0] == 'x' || lower[0] == 'w' || lower[0] == 'd')) {
     const bool is32 = lower[0] == 'w';
+    const bool isFp = lower[0] == 'd';
     int idx = 0;
     for (std::size_t i = 1; i < lower.size(); ++i) {
       if (!std::isdigit(static_cast<unsigned char>(lower[i]))) return std::nullopt;
       idx = idx * 10 + (lower[i] - '0');
+    }
+    if (isFp) {
+      if (idx >= 0 && idx <= 31) return std::pair{UC_ARM64_REG_D0 + idx, false};
+      return std::nullopt;
     }
     if (idx >= 0 && idx <= 28) {
       return std::pair{(is32 ? UC_ARM64_REG_W0 : UC_ARM64_REG_X0) + idx, is32};
@@ -77,6 +82,64 @@ bool isArm64CallInsn(uint32_t word) noexcept {
   // BLR Xn: 1101 0110 0011 1111 0000 00xx xxx0 0000
   if ((word & 0xfffffc1fu) == 0xd63f0000u) return true;
   return false;
+}
+
+std::optional<uint64_t> decodeArm64CallTarget(uc_engine* uc, uint64_t pc,
+                                              uint32_t word) noexcept {
+  if ((word & 0xfc000000u) == 0x94000000u) {
+    int64_t imm26 = static_cast<int64_t>(word & 0x03ffffffu);
+    if (imm26 & (1LL << 25)) imm26 -= (1LL << 26);
+    return static_cast<uint64_t>(static_cast<int64_t>(pc) + (imm26 << 2));
+  }
+  if ((word & 0xfffffc1fu) == 0xd63f0000u) {
+    const uint32_t rn = (word >> 5) & 0x1fu;
+    if (rn == 31) return std::nullopt;
+    int regId = (rn <= 28) ? (UC_ARM64_REG_X0 + static_cast<int>(rn))
+                           : (rn == 29 ? UC_ARM64_REG_X29 : UC_ARM64_REG_X30);
+    uint64_t val = 0;
+    if (uc_reg_read(uc, regId, &val) == UC_ERR_OK) return val;
+  }
+  return std::nullopt;
+}
+
+std::string_view resolveImportName(const binary::BinaryImage& image,
+                                   uint64_t target) {
+  if (auto imp = image.importNameAt(target); imp) return *imp;
+  if (const auto* sym = image.symbolAt(target); sym != nullptr && !sym->name.empty()) {
+    return sym->name;
+  }
+  if (image.arch() == Arch::AArch64 && image.isExecutable(target)) {
+    std::byte buf[16]{};
+    if (image.read(target, buf)) {
+      auto rd32 = [&](std::size_t off) -> uint32_t {
+        return static_cast<uint32_t>(std::to_integer<uint8_t>(buf[off])) |
+               (static_cast<uint32_t>(std::to_integer<uint8_t>(buf[off + 1])) << 8) |
+               (static_cast<uint32_t>(std::to_integer<uint8_t>(buf[off + 2])) << 16) |
+               (static_cast<uint32_t>(std::to_integer<uint8_t>(buf[off + 3])) << 24);
+      };
+      std::size_t off = 0;
+      uint32_t w0 = rd32(0);
+      if (w0 == 0xd503245fu) {
+        off = 4;
+        w0 = rd32(4);
+      }
+      const uint32_t w1 = rd32(off + 4);
+      if ((w0 & 0x9f000000u) == 0x90000000u &&
+          (w1 & 0xffc00000u) == 0xf9400000u &&
+          (w0 & 0x1fu) == ((w1 >> 5) & 0x1fu)) {
+        const uint32_t immlo = (w0 >> 29) & 0x3u;
+        const uint32_t immhi = (w0 >> 5) & 0x7ffffu;
+        int64_t imm21 = static_cast<int64_t>((immhi << 2) | immlo);
+        if (imm21 & (1LL << 20)) imm21 -= (1LL << 21);
+        const uint64_t adrpPc = (target + off) & ~0xfffULL;
+        const uint64_t page = static_cast<uint64_t>(
+            static_cast<int64_t>(adrpPc) + (imm21 << 12));
+        const uint64_t ldrOff = static_cast<uint64_t>((w1 >> 10) & 0xfffu) * 8ULL;
+        if (auto imp = image.importNameAt(page + ldrOff); imp) return *imp;
+      }
+    }
+  }
+  return {};
 }
 
 class UnicornEmulator final : public IEmulator {
@@ -170,6 +233,7 @@ class UnicornEmulator final : public IEmulator {
   }
 
   Result<void> seedImage(const binary::BinaryImage& image) override {
+    seededImage_ = &image;
     for (const binary::MemoryRegion& region : image.memory().regions()) {
       MemoryPermission perms = MemoryPermission::None;
       if (binary::hasPermission(region.permissions, binary::MemoryPermissions::Read)) {
@@ -303,8 +367,10 @@ class UnicornEmulator final : public IEmulator {
       const EmulatorRunConfig* cfg;
       uint64_t count = 0;
       EmulatorStop stop = EmulatorStop::Returned;
+      bool resumeAfterStub = false;
+      uint64_t resumePc = 0;
       std::vector<uint64_t> visited;
-    } state{this, &config, 0, EmulatorStop::Returned, {}};
+    } state{this, &config, 0, EmulatorStop::Returned, false, 0, {}};
 
     uc_hook writeHook = 0;
     uc_hook codeHook = 0;
@@ -332,13 +398,99 @@ class UnicornEmulator final : public IEmulator {
         uc_emu_stop(uc);
         return;
       }
-      if (st->cfg->stopOnCall && size == 4) {
+      if (size == 4) {
         uint32_t word = 0;
         if (uc_mem_read(uc, addr, &word, sizeof(word)) == UC_ERR_OK &&
             isArm64CallInsn(word)) {
-          st->stop = EmulatorStop::CallBoundary;
-          uc_emu_stop(uc);
-          return;
+          if (st->cfg->stopOnCall) {
+            st->stop = EmulatorStop::CallBoundary;
+            uc_emu_stop(uc);
+            return;
+          }
+          const auto tgt = decodeArm64CallTarget(uc, addr, word);
+          if (tgt.has_value() && st->self->seededImage_ != nullptr) {
+            if (st->cfg->enableLibcStubs) {
+              const std::string_view sym =
+                  resolveImportName(*st->self->seededImage_, *tgt);
+              if (!sym.empty()) {
+                bool handled = false;
+                uint64_t retVal = 0;
+                if (sym == "getpagesize") {
+                  retVal = 4096;
+                  handled = true;
+                } else if (sym == "pthread_mutex_lock" ||
+                           sym == "pthread_mutex_unlock" ||
+                           sym == "pthread_mutex_init" ||
+                           sym == "pthread_mutex_destroy" ||
+                           sym == "pthread_once" ||
+                           sym == "__cxa_guard_release" ||
+                           sym == "__cxa_guard_abort" ||
+                           sym == "__cxa_atexit") {
+                  retVal = 0;
+                  handled = true;
+                } else if (sym == "__cxa_guard_acquire") {
+                  retVal = 1;
+                  handled = true;
+                } else if (sym == "memset") {
+                  uint64_t dst = 0, val = 0, len = 0;
+                  uc_reg_read(uc, UC_ARM64_REG_X0, &dst);
+                  uc_reg_read(uc, UC_ARM64_REG_X1, &val);
+                  uc_reg_read(uc, UC_ARM64_REG_X2, &len);
+                  if (len <= 0x100000ULL) {
+                    std::vector<uint8_t> fill(static_cast<std::size_t>(len),
+                                              static_cast<uint8_t>(val & 0xffu));
+                    if (len == 0 ||
+                        uc_mem_write(uc, dst, fill.data(), fill.size()) == UC_ERR_OK) {
+                      if (len > 0) st->self->rawDirty_.push_back({dst, len});
+                      retVal = dst;
+                      handled = true;
+                    }
+                  }
+                } else if (sym == "memcpy" || sym == "memmove") {
+                  uint64_t dst = 0, src = 0, len = 0;
+                  uc_reg_read(uc, UC_ARM64_REG_X0, &dst);
+                  uc_reg_read(uc, UC_ARM64_REG_X1, &src);
+                  uc_reg_read(uc, UC_ARM64_REG_X2, &len);
+                  if (len <= 0x100000ULL) {
+                    std::vector<uint8_t> buf(static_cast<std::size_t>(len));
+                    if (len == 0 ||
+                        (uc_mem_read(uc, src, buf.data(), buf.size()) == UC_ERR_OK &&
+                         uc_mem_write(uc, dst, buf.data(), buf.size()) == UC_ERR_OK)) {
+                      if (len > 0) st->self->rawDirty_.push_back({dst, len});
+                      retVal = dst;
+                      handled = true;
+                    }
+                  }
+                } else if (sym == "strlen") {
+                  uint64_t s = 0;
+                  uc_reg_read(uc, UC_ARM64_REG_X0, &s);
+                  uint64_t len = 0;
+                  while (len < 0x10000ULL) {
+                    uint8_t b = 0;
+                    if (uc_mem_read(uc, s + len, &b, 1) != UC_ERR_OK) break;
+                    if (b == 0) break;
+                    ++len;
+                  }
+                  retVal = len;
+                  handled = true;
+                }
+                if (handled) {
+                  uc_reg_write(uc, UC_ARM64_REG_X0, &retVal);
+                  st->resumeAfterStub = true;
+                  st->resumePc = addr + 4;
+                  ++st->count;
+                  uc_emu_stop(uc);
+                  return;
+                }
+              }
+            }
+            if (!st->cfg->followInImageCalls ||
+                !st->self->seededImage_->isExecutable(*tgt)) {
+              st->stop = EmulatorStop::CallBoundary;
+              uc_emu_stop(uc);
+              return;
+            }
+          }
         }
       }
       if (st->cfg->recordVisitedPcs) {
@@ -354,8 +506,19 @@ class UnicornEmulator final : public IEmulator {
 
     const uint64_t maxInsns =
         config.maxInstructions == 0 ? 100000 : config.maxInstructions;
-    const uc_err errCode =
-        uc_emu_start(uc_, pc(), 0, 0, static_cast<std::size_t>(maxInsns));
+    uint64_t curPc = pc();
+    uc_err errCode = UC_ERR_OK;
+    while (state.count < maxInsns) {
+      state.resumeAfterStub = false;
+      const uint64_t remaining = maxInsns - state.count;
+      errCode = uc_emu_start(uc_, curPc, 0, 0, static_cast<std::size_t>(remaining));
+      if (state.resumeAfterStub) {
+        curPc = state.resumePc;
+        setPc(curPc);
+        continue;
+      }
+      break;
+    }
 
     uc_hook_del(uc_, codeHook);
     uc_hook_del(uc_, writeHook);
@@ -381,6 +544,7 @@ class UnicornEmulator final : public IEmulator {
  private:
   uc_engine* uc_ = nullptr;
   uint64_t pc_ = 0;
+  const binary::BinaryImage* seededImage_ = nullptr;
   std::unordered_set<uint64_t> mappedPages_;
   std::vector<MemoryRange> rawDirty_;
 };
