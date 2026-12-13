@@ -302,17 +302,28 @@ Result<VmEmuProbeResult> probeVmHandlerEmulated(
     emu = ownedEmu.get();
     XDEC_TRY_VOID(emu->seedImage(image));
   }
-  XDEC_TRY_VOID(emu->map(kStackBase, kStackSize,
-                         MemoryPermission::Read | MemoryPermission::Write));
-  XDEC_TRY_VOID(emu->map(kCtxBase, kCtxSize,
-                         MemoryPermission::Read | MemoryPermission::Write));
-  XDEC_TRY_VOID(emu->map(kRegFileBase, kRegFileSize,
-                         MemoryPermission::Read | MemoryPermission::Write));
-  XDEC_TRY_VOID(emu->map(kVpcBufBase, kVpcBufSize,
-                         MemoryPermission::Read | MemoryPermission::Write));
-  if (auxCount > 0) {
-    XDEC_TRY_VOID(emu->map(kAuxBufBase, auxCount * kAuxBufStride,
-                           MemoryPermission::Read | MemoryPermission::Write));
+  auto ensureMapped = [&](uint64_t addr, uint64_t size,
+                          MemoryPermission perms) -> Result<void> {
+    if (size == 0) return ok();
+    std::byte probeByte{};
+    if (emu->readMem(addr, std::span<std::byte>{&probeByte, 1}) &&
+        emu->readMem(addr + size - 1, std::span<std::byte>{&probeByte, 1})) {
+      return ok();
+    }
+    return emu->map(addr, size, perms);
+  };
+  XDEC_TRY_VOID(ensureMapped(kStackBase, kStackSize,
+                             MemoryPermission::Read | MemoryPermission::Write));
+  XDEC_TRY_VOID(ensureMapped(kCtxBase, kCtxSize,
+                             MemoryPermission::Read | MemoryPermission::Write));
+  XDEC_TRY_VOID(ensureMapped(kRegFileBase, kRegFileSize,
+                             MemoryPermission::Read | MemoryPermission::Write));
+  XDEC_TRY_VOID(ensureMapped(kVpcBufBase, kVpcBufSize,
+                             MemoryPermission::Read | MemoryPermission::Write));
+  for (std::size_t i = 0; i < auxCount; ++i) {
+    XDEC_TRY_VOID(ensureMapped(
+        kAuxBufBase + i * kAuxBufStride, kAuxBufStride,
+        MemoryPermission::Read | MemoryPermission::Write));
   }
 
   auto resetScratchAndDirty = [&]() {

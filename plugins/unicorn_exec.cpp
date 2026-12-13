@@ -234,6 +234,7 @@ class UnicornEmulator final : public IEmulator {
 
   Result<void> seedImage(const binary::BinaryImage& image) override {
     seededImage_ = &image;
+    heapCursor_ = kSyntheticHeapBase;
     for (const binary::MemoryRegion& region : image.memory().regions()) {
       MemoryPermission perms = MemoryPermission::None;
       if (binary::hasPermission(region.permissions, binary::MemoryPermissions::Read)) {
@@ -253,6 +254,22 @@ class UnicornEmulator final : public IEmulator {
         return err(DiagCode::IoError,
                    std::format("uc_mem_write(0x{:x}) failed: {}", region.va,
                                uc_strerror(e)));
+      }
+    }
+    const uint64_t heapEnd = kSyntheticHeapBase + kSyntheticHeapSize;
+    for (const binary::MemoryOverlayPatch& patch : image.overlayPatches()) {
+      if (patch.bytes.empty() || image.memory().isMapped(patch.va)) continue;
+      XDEC_TRY_VOID(map(patch.va, patch.bytes.size(),
+                        MemoryPermission::Read | MemoryPermission::Write));
+      uc_err e = uc_mem_write(uc_, patch.va, patch.bytes.data(), patch.bytes.size());
+      if (e != UC_ERR_OK) {
+        return err(DiagCode::IoError,
+                   std::format("uc_mem_write(0x{:x}) failed: {}", patch.va,
+                               uc_strerror(e)));
+      }
+      const uint64_t pEnd = patch.va + patch.bytes.size();
+      if (patch.va >= kSyntheticHeapBase && pEnd <= heapEnd && pEnd > heapCursor_) {
+        heapCursor_ = (pEnd + 15ULL) & ~15ULL;
       }
     }
     clearDirty();
@@ -362,6 +379,12 @@ class UnicornEmulator final : public IEmulator {
 
   EmulatorRunResult run(const EmulatorRunConfig& config) override {
     EmulatorRunResult out;
+    if (config.enableLibcStubs && !heapMapped_) {
+      if (map(kSyntheticHeapBase, kSyntheticHeapSize,
+              MemoryPermission::Read | MemoryPermission::Write)) {
+        heapMapped_ = true;
+      }
+    }
     struct HookState {
       UnicornEmulator* self;
       const EmulatorRunConfig* cfg;
@@ -473,6 +496,63 @@ class UnicornEmulator final : public IEmulator {
                   }
                   retVal = len;
                   handled = true;
+                } else if (sym == "malloc" || sym == "_Znwm" || sym == "_Znam") {
+                  uint64_t sz = 0;
+                  uc_reg_read(uc, UC_ARM64_REG_X0, &sz);
+                  const uint64_t req = sz == 0 ? 16ULL : sz;
+                  const uint64_t aligned = (req + 15ULL) & ~15ULL;
+                  const uint64_t heapEnd = kSyntheticHeapBase + kSyntheticHeapSize;
+                  if (aligned <= kSyntheticHeapSize &&
+                      st->self->heapCursor_ <= heapEnd &&
+                      heapEnd - st->self->heapCursor_ >= aligned) {
+                    retVal = st->self->heapCursor_;
+                    st->self->heapCursor_ += aligned;
+                    handled = true;
+                  }
+                } else if (sym == "calloc") {
+                  uint64_t cnt = 0, elem = 0;
+                  uc_reg_read(uc, UC_ARM64_REG_X0, &cnt);
+                  uc_reg_read(uc, UC_ARM64_REG_X1, &elem);
+                  if (cnt <= kSyntheticHeapSize && elem <= kSyntheticHeapSize) {
+                    const uint64_t total = cnt * elem;
+                    const uint64_t req = total == 0 ? 16ULL : total;
+                    const uint64_t aligned = (req + 15ULL) & ~15ULL;
+                    const uint64_t heapEnd = kSyntheticHeapBase + kSyntheticHeapSize;
+                    if (aligned <= kSyntheticHeapSize &&
+                        st->self->heapCursor_ <= heapEnd &&
+                        heapEnd - st->self->heapCursor_ >= aligned) {
+                      retVal = st->self->heapCursor_;
+                      st->self->heapCursor_ += aligned;
+                      handled = true;
+                    }
+                  }
+                } else if (sym == "realloc") {
+                  uint64_t oldPtr = 0, sz = 0;
+                  uc_reg_read(uc, UC_ARM64_REG_X0, &oldPtr);
+                  uc_reg_read(uc, UC_ARM64_REG_X1, &sz);
+                  const uint64_t req = sz == 0 ? 16ULL : sz;
+                  const uint64_t aligned = (req + 15ULL) & ~15ULL;
+                  const uint64_t heapEnd = kSyntheticHeapBase + kSyntheticHeapSize;
+                  if (aligned <= kSyntheticHeapSize &&
+                      st->self->heapCursor_ <= heapEnd &&
+                      heapEnd - st->self->heapCursor_ >= aligned) {
+                    retVal = st->self->heapCursor_;
+                    st->self->heapCursor_ += aligned;
+                    if (oldPtr >= kSyntheticHeapBase && oldPtr < heapEnd &&
+                        sz > 0 && sz <= 0x100000ULL) {
+                      const uint64_t copyLen =
+                          std::min<uint64_t>(sz, heapEnd - oldPtr);
+                      std::vector<uint8_t> buf(static_cast<std::size_t>(copyLen));
+                      if (uc_mem_read(uc, oldPtr, buf.data(), buf.size()) == UC_ERR_OK &&
+                          uc_mem_write(uc, retVal, buf.data(), buf.size()) == UC_ERR_OK) {
+                        st->self->rawDirty_.push_back({retVal, copyLen});
+                      }
+                    }
+                    handled = true;
+                  }
+                } else if (sym == "free" || sym == "_ZdlPv" || sym == "_ZdaPv") {
+                  retVal = 0;
+                  handled = true;
                 }
                 if (handled) {
                   uc_reg_write(uc, UC_ARM64_REG_X0, &retVal);
@@ -547,6 +627,8 @@ class UnicornEmulator final : public IEmulator {
   const binary::BinaryImage* seededImage_ = nullptr;
   std::unordered_set<uint64_t> mappedPages_;
   std::vector<MemoryRange> rawDirty_;
+  bool heapMapped_ = false;
+  uint64_t heapCursor_ = kSyntheticHeapBase;
 };
 
 }  // namespace

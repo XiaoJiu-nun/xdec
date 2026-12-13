@@ -421,3 +421,47 @@ TEST_CASE("Optional Unicorn backend matches xdec on init decryption and MBA VM p
   CHECK(probeRes->kind == xdec::exec::VmEmuOpKind::RegBinOp);
   CHECK(probeRes->exprOp == xdec::il::ExprOp::Add);
 }
+
+TEST_CASE("probeVmHandlerEmulated reuses a shared emulator across handlers without page overlap",
+          "[exec][emulator]") {
+  const auto addCode = encodeWords({
+      0xf9400a60u,  // ldr  x0, [x19, #0x10]
+      0xb9402261u,  // ldr  w1, [x19, #0x20]
+      0x12001c22u,  // and  w2, w1, #0xff
+      0x53083c23u,  // ubfx w3, w1, #8, #8
+      0x53105c24u,  // ubfx w4, w1, #16, #8
+      0xf8637805u,  // ldr  x5, [x0, x3, lsl #3]
+      0xf8647806u,  // ldr  x6, [x0, x4, lsl #3]
+      0x8b0600a7u,  // add  x7, x5, x6
+      0xf8227807u,  // str  x7, [x0, x2, lsl #3]
+      0xd65f03c0u,  // ret
+  });
+  auto img = makeSyntheticArm64Image(0x1000, addCode, 0x2000, std::vector<std::byte>(16));
+  auto sharedEmu = xdec::exec::createEmulator("xdec", arm64Engine());
+  REQUIRE(sharedEmu);
+  REQUIRE((*sharedEmu)->seedImage(*img));
+
+  xdec::exec::VmEmuProbeSpec spec;
+  spec.backendName = "xdec";
+  spec.ctxBaseRegName = "x19";
+  spec.regFileMode = xdec::exec::VmEmuRegFileMode::IndirectFromCtx;
+  spec.regFileOffset = 0x10;
+  spec.regSlotScale = 8;
+  spec.insnWordOffset = 0x20;
+  spec.operandFields = {{0, 0xff}, {8, 0xff}, {16, 0xff}};
+  spec.reusableEmulator = sharedEmu->get();
+  spec.extraCtxPointerOffsets = {0x30};
+
+  auto res1 = xdec::exec::probeVmHandlerEmulated(*img, arm64Engine(), 0x1000, spec);
+  REQUIRE(res1);
+  REQUIRE(res1->recognized);
+  CHECK(res1->exprOp == xdec::il::ExprOp::Add);
+
+  // Second call on the same reusableEmulator with additional aux buffers must
+  // not fail with "guest mapping overlaps an existing page".
+  spec.extraCtxPointerOffsets = {0x30, 0x38, 0x40};
+  auto res2 = xdec::exec::probeVmHandlerEmulated(*img, arm64Engine(), 0x1000, spec);
+  REQUIRE(res2);
+  REQUIRE(res2->recognized);
+  CHECK(res2->exprOp == xdec::il::ExprOp::Add);
+}

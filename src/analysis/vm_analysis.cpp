@@ -1863,6 +1863,35 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
         consider(std::move(m), scoreRegOp(usedAux ? 90 : 91, isCmp));
         continue;
       }
+      // Support `R[A] = R[B] op *(vPC + off)` when writing directly into an
+      // indexed register-file slot and the other operand is an immediate loaded
+      // from the bytecode stream (a fixed non-SP EntryReg base).
+      auto isBytecodeStreamImm = [&](const DerefLoad& ld) -> bool {
+        return st.dst.isIndexed && ld.isLoad && !ld.slotInfo.isIndexed &&
+               ld.slotInfo.fixedSlot.has_value() &&
+               !ld.slotInfo.fixedSlot->base.isHostSp &&
+               ld.slotInfo.fixedSlot->base.kind == CanonicalBaseKind::EntryReg;
+      };
+      const bool l0BcImm = !l0Valid && isBytecodeStreamImm(l0);
+      const bool l1BcImm = !l1Valid && isBytecodeStreamImm(l1);
+      if ((l0Valid && l1BcImm) || (l1Valid && l0BcImm)) {
+        const DerefLoad& bcLoad = l1BcImm ? l1 : l0;
+        VmHandlerMatch m;
+        m.aluOp = ve.op;
+        const bool isCmp = isCompareOp(ve.op);
+        if (isCmp) {
+          m.kind = VmHandlerKind::RegCmp;
+        } else if (isFloatOp(ve.op)) {
+          m.kind = VmHandlerKind::RegFloatBinOp;
+        } else {
+          m.kind = VmHandlerKind::RegBinOpImm;
+        }
+        m.bindings.offsets["scale"] = st.dst.slot.scale;
+        m.bindings.offsets["imm_off"] = bcLoad.slotInfo.fixedSlot->offset;
+        m.note = dstTag + "+bcimm" + (fwd.empty() ? "" : "+fwd");
+        consider(std::move(m), scoreRegOp(89, isCmp));
+        continue;
+      }
       if ((l0Valid && c1) || (l1Valid && c0)) {
         // Ignore VM operand-field unpacking `(insn >> shift) & mask` written to
         // fixed scratch slots rather than arithmetic register writes.
@@ -1983,6 +2012,24 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
           consider(std::move(m), scoreRegOp(mvBase, false));
           continue;
         }
+      }
+    }
+
+    // Register Load Const from bytecode stream: `R[A] = *(vPC + off)` in
+    // direct-threaded / variable-width bytecode VMs.
+    if (st.dst.isIndexed && !narrowTagSubfield) {
+      const DerefLoad src = inspectLoadedExpr(fn, coreVal, fwd);
+      if (src.isLoad && !src.slotInfo.isIndexed &&
+          src.slotInfo.fixedSlot.has_value() &&
+          !src.slotInfo.fixedSlot->base.isHostSp &&
+          src.slotInfo.fixedSlot->base.kind == CanonicalBaseKind::EntryReg) {
+        VmHandlerMatch m;
+        m.kind = VmHandlerKind::RegLoadConst;
+        m.bindings.offsets["scale"] = st.dst.slot.scale;
+        m.bindings.offsets["imm_off"] = src.slotInfo.fixedSlot->offset;
+        m.note = dstTag + "+bcimm";
+        consider(std::move(m), scoreRegOp(86, false));
+        continue;
       }
     }
 

@@ -20,6 +20,9 @@
 
 namespace xdec::exec {
 
+inline constexpr uint64_t kSyntheticHeapBase = 0x7ffc00000000ULL;
+inline constexpr uint64_t kSyntheticHeapSize = 0x00200000ULL;  // 2 MiB
+
 enum class EmulatorStop : uint8_t {
   Returned,
   StopAddress,
@@ -149,6 +152,8 @@ class XdecEmulator final : public IEmulator {
   GuestAddressSpace memory_;
   MachineState state_;
   const binary::BinaryImage* seededImage_ = nullptr;
+  bool heapMapped_ = false;
+  uint64_t heapCursor_ = kSyntheticHeapBase;
 };
 
 using EmulatorFactory =

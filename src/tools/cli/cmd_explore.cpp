@@ -87,6 +87,21 @@ namespace {
       out.push_back(xdec::analysis::StringSectionSpan{sec.va, sec.name, view});
     }
   }
+  // Fallback for ELF binaries with stripped/wiped section headers: scan
+  // readable PT_LOAD memory regions directly.
+  if (out.empty() && onlySection.empty()) {
+    for (const auto& reg : image.memory().regions()) {
+      if (reg.fileSize == 0 ||
+          !xdec::binary::hasPermission(reg.permissions,
+                                       xdec::binary::MemoryPermissions::Read)) {
+        continue;
+      }
+      const auto view = image.memory().directView(reg.va, reg.fileSize);
+      if (!view.empty()) {
+        out.push_back(xdec::analysis::StringSectionSpan{reg.va, reg.name, view});
+      }
+    }
+  }
   return out;
 }
 

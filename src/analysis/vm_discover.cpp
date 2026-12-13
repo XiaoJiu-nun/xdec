@@ -234,19 +234,63 @@ VmDiscoveryResult discoverVmCandidates(const binary::BinaryImage& image,
     return result;
   }
 
-  // 1. Scan data/rodata sections for pointer & i32-offset runs into executable sections.
+  struct ScanSpan {
+    uint64_t va = 0;
+    uint64_t size = 0;
+    std::string name;
+    bool executable = false;
+  };
+  std::vector<ScanSpan> dataSpans;
   for (const binary::Section& sec : image.sections()) {
-    if (!sec.allocated || !sec.programData || sec.zeroFilled || sec.code) {
+    if (!sec.allocated || !sec.programData || sec.zeroFilled || sec.code ||
+        sec.size == 0 || sec.va == ~uint64_t{0}) {
       continue;
     }
     if (isIgnoredTableSection(sec.name)) {
       continue;
     }
+    if (!image.isMapped(sec.va)) {
+      continue;
+    }
+    dataSpans.push_back(ScanSpan{sec.va, sec.size, sec.name, false});
+  }
+  // Fallback for ELF binaries with stripped/wiped section headers (e.g.
+  // Android native packers): scan PT_LOAD memory regions directly.
+  if (dataSpans.empty()) {
+    for (const binary::MemoryRegion& reg : image.memory().regions()) {
+      if (reg.fileSize == 0 ||
+          !binary::hasPermission(reg.permissions, binary::MemoryPermissions::Read)) {
+        continue;
+      }
+      const bool isExec =
+          binary::hasPermission(reg.permissions, binary::MemoryPermissions::Execute);
+      dataSpans.push_back(ScanSpan{reg.va, reg.fileSize, reg.name, isExec});
+    }
+  }
+  // Also scan runtime overlay patches that live outside static data spans
+  // (e.g. heap-allocated decrypted handler tables from `--emu-init`).
+  for (const binary::MemoryOverlayPatch& patch : image.overlayPatches()) {
+    if (patch.bytes.size() < options.minTableEntries * 4) continue;
+    bool covered = false;
+    for (const ScanSpan& sp : dataSpans) {
+      if (patch.va >= sp.va &&
+          patch.va + patch.bytes.size() <= sp.va + sp.size) {
+        covered = true;
+        break;
+      }
+    }
+    if (!covered) {
+      dataSpans.push_back(
+          ScanSpan{patch.va, patch.bytes.size(), "overlay@heap", false});
+    }
+  }
 
+  // 1. Scan data/rodata spans for pointer & i32-offset runs into executable code.
+  for (const ScanSpan& sec : dataSpans) {
     // 64-bit pointer tables
     if (ptrBytes == 8 && sec.size >= options.minTableEntries * 8) {
       uint64_t cur = sec.va;
-      const uint64_t end = sec.endVa();
+      const uint64_t end = sec.va + sec.size;
       while (cur + 8 <= end) {
         VmTableCandidate probe;
         probe.tableVa = cur;
@@ -270,10 +314,13 @@ VmDiscoveryResult discoverVmCandidates(const binary::BinaryImage& image,
       }
     }
 
-    // Optional 32-bit table-relative signed offset runs (base == tableStartVa)
-    if (options.scanRelative32 && sec.size >= options.minTableEntries * 4) {
+    // Optional 32-bit table-relative signed offset runs (base == tableStartVa).
+    // Skip executable PT_LOAD fallback spans to avoid matching machine code /
+    // compressed blobs as bogus stride=4 offset tables.
+    if (options.scanRelative32 && !sec.executable &&
+        sec.size >= options.minTableEntries * 4) {
       uint64_t cur = sec.va;
-      const uint64_t end = sec.endVa();
+      const uint64_t end = sec.va + sec.size;
       while (cur + 4 <= end) {
         VmTableCandidate probe;
         probe.tableVa = cur;
@@ -331,9 +378,26 @@ VmDiscoveryResult discoverVmCandidates(const binary::BinaryImage& image,
   }
 
   if (image.arch() == Arch::AArch64) {
+    std::vector<ScanSpan> codeSpans;
     for (const binary::Section& sec : image.sections()) {
-      if (!sec.allocated || !sec.code || sec.zeroFilled) continue;
-      if (isIgnoredTableSection(sec.name)) continue;
+      if (!sec.allocated || !sec.code || sec.zeroFilled || sec.size == 0 ||
+          sec.va == ~uint64_t{0}) {
+        continue;
+      }
+      if (isIgnoredTableSection(sec.name) || !image.isMapped(sec.va)) continue;
+      codeSpans.push_back(ScanSpan{sec.va, sec.size, sec.name});
+    }
+    if (codeSpans.empty()) {
+      for (const binary::MemoryRegion& reg : image.memory().regions()) {
+        if (reg.fileSize == 0 ||
+            !binary::hasPermission(reg.permissions,
+                                   binary::MemoryPermissions::Execute)) {
+          continue;
+        }
+        codeSpans.push_back(ScanSpan{reg.va, reg.fileSize, reg.name});
+      }
+    }
+    for (const ScanSpan& sec : codeSpans) {
       auto view = image.codeView(sec.va, sec.size);
       if (!view) continue;
       const auto* raw = reinterpret_cast<const uint8_t*>(view->data());

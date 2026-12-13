@@ -92,8 +92,9 @@ std::string_view resolveImportNameAtTarget(const binary::BinaryImage& image,
 class XdecBoundaryHandler final : public IExternalHandler {
  public:
   XdecBoundaryHandler(const EmulatorRunConfig& config,
-                      const binary::BinaryImage* image)
-      : config_(config), image_(image) {}
+                      const binary::BinaryImage* image,
+                      uint64_t* heapCursor)
+      : config_(config), image_(image), heapCursor_(heapCursor) {}
 
   [[nodiscard]] EmulatorStop stopReason() const noexcept { return stopReason_; }
 
@@ -188,6 +189,69 @@ class XdecBoundaryHandler final : public IExternalHandler {
               return resp;
             }
           }
+          if ((symName == "malloc" || symName == "_Znwm" || symName == "_Znam") &&
+              heapCursor_ != nullptr) {
+            auto rSize = state.read("x0");
+            if (rSize) {
+              const uint64_t req = rSize->lo == 0 ? 16ULL : rSize->lo;
+              const uint64_t aligned = (req + 15ULL) & ~15ULL;
+              const uint64_t heapEnd = kSyntheticHeapBase + kSyntheticHeapSize;
+              if (aligned <= kSyntheticHeapSize && *heapCursor_ <= heapEnd &&
+                  heapEnd - *heapCursor_ >= aligned) {
+                const uint64_t ptr = *heapCursor_;
+                *heapCursor_ += aligned;
+                setX0(ptr);
+                return resp;
+              }
+            }
+          }
+          if (symName == "calloc" && heapCursor_ != nullptr) {
+            auto rCount = state.read("x0");
+            auto rElem = state.read("x1");
+            if (rCount && rElem && rCount->lo <= kSyntheticHeapSize &&
+                rElem->lo <= kSyntheticHeapSize) {
+              const uint64_t total = rCount->lo * rElem->lo;
+              const uint64_t req = total == 0 ? 16ULL : total;
+              const uint64_t aligned = (req + 15ULL) & ~15ULL;
+              const uint64_t heapEnd = kSyntheticHeapBase + kSyntheticHeapSize;
+              if (aligned <= kSyntheticHeapSize && *heapCursor_ <= heapEnd &&
+                  heapEnd - *heapCursor_ >= aligned) {
+                const uint64_t ptr = *heapCursor_;
+                *heapCursor_ += aligned;
+                setX0(ptr);
+                return resp;
+              }
+            }
+          }
+          if (symName == "realloc" && heapCursor_ != nullptr) {
+            auto rOld = state.read("x0");
+            auto rSize = state.read("x1");
+            if (rOld && rSize) {
+              const uint64_t req = rSize->lo == 0 ? 16ULL : rSize->lo;
+              const uint64_t aligned = (req + 15ULL) & ~15ULL;
+              const uint64_t heapEnd = kSyntheticHeapBase + kSyntheticHeapSize;
+              if (aligned <= kSyntheticHeapSize && *heapCursor_ <= heapEnd &&
+                  heapEnd - *heapCursor_ >= aligned) {
+                const uint64_t ptr = *heapCursor_;
+                *heapCursor_ += aligned;
+                if (rOld->lo >= kSyntheticHeapBase && rOld->lo < heapEnd &&
+                    rSize->lo > 0 && rSize->lo <= 0x100000ULL) {
+                  const uint64_t copyLen =
+                      std::min<uint64_t>(rSize->lo, heapEnd - rOld->lo);
+                  std::vector<std::byte> buf(static_cast<std::size_t>(copyLen));
+                  if (memory.readBytes(rOld->lo, buf)) {
+                    resp.memory.push_back(MemoryPatch::write(ptr, std::move(buf)));
+                  }
+                }
+                setX0(ptr);
+                return resp;
+              }
+            }
+          }
+          if (symName == "free" || symName == "_ZdlPv" || symName == "_ZdaPv") {
+            setX0(0);
+            return resp;
+          }
         }
       }
       if (!config_.stopOnCall && config_.followInImageCalls &&
@@ -216,6 +280,7 @@ class XdecBoundaryHandler final : public IExternalHandler {
  private:
   const EmulatorRunConfig& config_;
   const binary::BinaryImage* image_;
+  uint64_t* heapCursor_ = nullptr;
   EmulatorStop stopReason_ = EmulatorStop::Stopped;
 };
 
@@ -263,6 +328,14 @@ Result<void> XdecEmulator::protect(uint64_t address, uint64_t size,
 
 Result<void> XdecEmulator::seedImage(const binary::BinaryImage& image) {
   seededImage_ = &image;
+  heapCursor_ = kSyntheticHeapBase;
+  const uint64_t heapEnd = kSyntheticHeapBase + kSyntheticHeapSize;
+  for (const binary::MemoryOverlayPatch& patch : image.overlayPatches()) {
+    const uint64_t pEnd = patch.va + patch.bytes.size();
+    if (patch.va >= kSyntheticHeapBase && pEnd <= heapEnd && pEnd > heapCursor_) {
+      heapCursor_ = (pEnd + 15ULL) & ~15ULL;
+    }
+  }
   return memory_.seedImage(image);
 }
 
@@ -321,8 +394,16 @@ EmulatorRunResult XdecEmulator::run(const EmulatorRunConfig& config) {
     };
   }
 
+  if (config.enableLibcStubs && !heapMapped_) {
+    if (auto mapped = memory_.map(kSyntheticHeapBase, kSyntheticHeapSize,
+                                  MemoryPermission::Read | MemoryPermission::Write);
+        mapped) {
+      heapMapped_ = true;
+    }
+  }
+
   ExecSession session{*engine_, memory_, state_, std::move(opts)};
-  XdecBoundaryHandler boundaryHandler{config, seededImage_};
+  XdecBoundaryHandler boundaryHandler{config, seededImage_, &heapCursor_};
   session.setExternalHandler(&boundaryHandler);
 
   VisitedPcObserver pcObserver;

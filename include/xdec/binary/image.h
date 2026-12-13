@@ -230,7 +230,7 @@ class BinaryImage {
   /// identifiable without guessing.
   [[nodiscard]] std::optional<std::string_view> importNameAt(uint64_t va) const noexcept;
 
-  [[nodiscard]] bool isMapped(uint64_t va) const noexcept { return contents_.memory.isMapped(va); }
+  [[nodiscard]] bool isMapped(uint64_t va) const noexcept;
   [[nodiscard]] bool isExecutable(uint64_t va) const noexcept;
   [[nodiscard]] bool isWritable(uint64_t va) const noexcept;
 

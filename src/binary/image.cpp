@@ -319,6 +319,24 @@ bool BinaryImage::isWritable(uint64_t va) const noexcept {
   return region != nullptr && hasPermission(region->permissions, MemoryPermissions::Write);
 }
 
+bool BinaryImage::isMapped(uint64_t va) const noexcept {
+  if (contents_.memory.isMapped(va)) {
+    return true;
+  }
+  if (!overlayPatches_.empty()) {
+    auto it = std::lower_bound(
+        overlayPatches_.begin(), overlayPatches_.end(), va,
+        [](const MemoryOverlayPatch& p, uint64_t addr) {
+          return p.va + p.bytes.size() <= addr;
+        });
+    if (it != overlayPatches_.end() && va >= it->va &&
+        va < it->va + it->bytes.size()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool BinaryImage::isImmutable(uint64_t va, uint64_t size) const noexcept {
   if (size == 0 || va + size < va) {
     return false;
@@ -444,15 +462,44 @@ void BinaryImage::applyOverlayPatches(
 }
 
 Result<void> BinaryImage::read(uint64_t va, std::span<std::byte> out) const {
-  XDEC_TRY_VOID(contents_.memory.read(va, out));
-
-  // Overlay statically resolvable relocations. Without this a pointer slot
-  // reads as its unrelocated placeholder, which for RELA-style relocations is
-  // usually zero: every jump table walked through such a slot would look empty.
   if (out.empty()) {
     return ok();
   }
   const uint64_t size = out.size();
+  auto memRes = contents_.memory.read(va, out);
+  if (!memRes) {
+    // Allow reads targeting synthetic out-of-image overlay regions (such as
+    // init-time heap-allocated tables) when the entire requested span is
+    // covered by `overlayPatches_`.
+    if (!overlayPatches_.empty() && va + size >= va) {
+      const uint64_t end = va + size;
+      uint64_t covered = va;
+      auto it = std::lower_bound(
+          overlayPatches_.begin(), overlayPatches_.end(), va,
+          [](const MemoryOverlayPatch& p, uint64_t addr) {
+            return p.va + p.bytes.size() <= addr;
+          });
+      for (; it != overlayPatches_.end() && covered < end; ++it) {
+        if (it->va > covered) break;
+        const uint64_t patchEnd = it->va + it->bytes.size();
+        const uint64_t copyEnd = std::min(end, patchEnd);
+        if (copyEnd > covered) {
+          std::memcpy(out.data() + (covered - va),
+                      it->bytes.data() + (covered - it->va),
+                      static_cast<std::size_t>(copyEnd - covered));
+          covered = copyEnd;
+        }
+      }
+      if (covered >= end) {
+        return ok();
+      }
+    }
+    return memRes;
+  }
+
+  // Overlay statically resolvable relocations. Without this a pointer slot
+  // reads as its unrelocated placeholder, which for RELA-style relocations is
+  // usually zero: every jump table walked through such a slot would look empty.
   if (!relocationsByAddress_.empty() && va < highestRelocationEndVa_ &&
       va + size > lowestRelocationVa_) {
     const uint64_t searchStart = va >= maxRelocationWidth_ ? va - maxRelocationWidth_ : 0;

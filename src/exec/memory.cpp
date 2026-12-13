@@ -150,6 +150,13 @@ Result<void> GuestAddressSpace::seedImage(const binary::BinaryImage& image) {
       offset += chunk;
     }
   }
+  for (const binary::MemoryOverlayPatch& patch : image.overlayPatches()) {
+    if (patch.bytes.empty() || image.memory().isMapped(patch.va)) {
+      continue;
+    }
+    XDEC_TRY_VOID(seed(patch.va, patch.bytes,
+                       MemoryPermission::Read | MemoryPermission::Write));
+  }
   clearDirty();
   return ok();
 }
