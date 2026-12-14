@@ -1131,3 +1131,43 @@ TEST_CASE("GuidedSymExecutor local dominator fallback resolves deep branch after
   CHECK_FALSE(res.complete);
   REQUIRE(res.targets == std::vector<uint64_t>{0x9000, 0x9010});
 }
+
+TEST_CASE("GuidedSymExecutor handles deep shared MBA DAG without exponential blowup",
+          "[analysis][guided-sym]") {
+  il::Function fn(Arch::AArch64, test::arm64Registers(), 0x1000);
+  const il::RegId x0 = fn.registers().find("x0");
+  const il::BlockId entry = fn.createBlock(0x1000);
+  const il::BlockId dispatch = fn.createBlock(0x1010);
+  const il::BlockId fail = fn.createBlock(0x1020);
+  fn.setEntryBlock(entry);
+  fn.appendReturn(fail, 0x1020);
+
+  // Build a depth-40 Fibonacci-style shared DAG (2^40 paths if unmemoized).
+  const il::Type u64 = il::Type::integer(64);
+  il::ExprId prev = fn.entryReg(x0);
+  il::ExprId cur = fn.binary(il::ExprOp::Xor, prev, fn.constant(u64, 1));
+  for (int i = 0; i < 40; ++i) {
+    const il::ExprId next = fn.binary(
+        il::ExprOp::Add, fn.binary(il::ExprOp::Xor, cur, prev),
+        fn.binary(il::ExprOp::And, cur, prev));
+    prev = cur;
+    cur = next;
+  }
+  const il::ExprId idx = fn.binary(il::ExprOp::And, cur, fn.constant(u64, 1));
+  fn.appendCondBranch(
+      entry, 0x1004,
+      fn.binary(il::ExprOp::CmpLeU, idx, fn.constant(u64, 1)), dispatch, fail);
+  const il::ExprId target = fn.binary(
+      il::ExprOp::Add, fn.constant(u64, 0x5000),
+      fn.binary(il::ExprOp::Shl, idx, fn.constant(u64, 4)));
+  fn.appendIndirectBranch(dispatch, 0x1014, target);
+  fn.rebuildEdges();
+
+  analysis::GuidedSymOptions opts;
+  opts.maxStates = 16;
+  opts.enableConcolic = true;
+  opts.maxConcolicSeeds = 4;
+  // Must finish promptly (milliseconds, not 2^40 hang) without throwing.
+  const auto res = analysis::solveIndirectGuided(fn, emptyReader(), nullptr, dispatch, target, opts);
+  CHECK(res.statesExplored <= opts.maxStates);
+}

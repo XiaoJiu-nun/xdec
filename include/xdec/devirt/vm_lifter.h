@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 #include "xdec/analysis/abi.h"
 #include "xdec/analysis/vm_analysis.h"
@@ -39,6 +40,25 @@ struct VmSpecializeOptions {
     const il::Function& cfgFn, pass::Registry& registry,
     const VmSpecializeOptions& options = {});
 
+/// Byte-offset operand layout for direct-threaded / variable-width bytecode
+/// VMs whose instructions are flat structs (e.g. `[opcode:u16, regs:u8[], imm:u64]`)
+/// rather than single packed 32-bit bitfield words.
+struct VmByteOffsetLayout {
+  uint32_t defaultInsnBytes = 16;
+  uint32_t opcodeOffset = 0;
+  uint32_t opcodeBytes = 2;
+  uint32_t dstOffset = 2;
+  uint32_t src1Offset = 5;
+  uint32_t src2Offset = 6;
+  uint32_t regIndexBytes = 1;
+  uint32_t immOffset = 8;
+  uint32_t immBytes = 8;
+  uint32_t jumpScaleBytes = 16;
+  bool jumpRelativeToCurPc = true;
+  /// Optional per-opcode instruction byte-width overrides (e.g. 16B vs 32B).
+  std::unordered_map<uint64_t, uint32_t> opcodeInsnBytes;
+};
+
 struct VmInsnEncoding {
   uint32_t wordBytes = 4;  // 1, 2, 4, or 8 bytes per bytecode instruction
   uint32_t opcodeShift = 0;
@@ -50,6 +70,9 @@ struct VmInsnEncoding {
   uint64_t immMask = 0xffff;
   bool immSigned = true;
   bool relativeJumpTargets = true;
+  /// When set, overrides packed-word bitfield decoding with byte-offset
+  /// variable-width direct-threaded decoding.
+  std::optional<VmByteOffsetLayout> byteLayout;
 };
 
 struct VmBytecodeLiftOptions {

@@ -363,6 +363,8 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
   std::optional<uint64_t> tableAddr;
   uint64_t tableCount = 0;
   uint64_t tableStride = 8;
+  uint64_t tableShift = 0;
+  std::optional<bool> tableSigned;
   std::optional<uint64_t> baseAddr;
   uint64_t rounds = 4;
   bool jsonOut = false;
@@ -390,6 +392,7 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
   bool emuProbe = false;
   bool emuVerify = false;
   std::optional<uint8_t> emuTag;
+  uint64_t scanJobs = 1;
 
   std::size_t i = 0;
   if (i < options.size() && !options[i].starts_with("-")) {
@@ -434,10 +437,22 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
     } else if (opt == "--stride") {
       std::string_view v;
       if (!takeValue(opt, v)) return 1;
-      if (!parseNumber(v, tableStride) || (tableStride != 4 && tableStride != 8)) {
-        printError("invalid --stride '{}' (expected 4 or 8)", v);
+      if (!parseNumber(v, tableStride) ||
+          (tableStride != 1 && tableStride != 2 && tableStride != 4 && tableStride != 8)) {
+        printError("invalid --stride '{}' (expected 1, 2, 4, or 8)", v);
         return 1;
       }
+    } else if (opt == "--shift") {
+      std::string_view v;
+      if (!takeValue(opt, v)) return 1;
+      if (!parseNumber(v, tableShift) || tableShift > 8) {
+        printError("invalid --shift '{}' (expected 0..8)", v);
+        return 1;
+      }
+    } else if (opt == "--signed") {
+      tableSigned = true;
+    } else if (opt == "--unsigned") {
+      tableSigned = false;
     } else if (opt == "--base") {
       std::string_view v;
       if (!takeValue(opt, v)) return 1;
@@ -532,6 +547,13 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
       std::string_view v;
       if (!takeValue(opt, v)) return 1;
       devirtOutPath = std::string(v);
+    } else if (opt == "-j" || opt == "--jobs") {
+      std::string_view v;
+      if (!takeValue(opt, v)) return 1;
+      if (!parseNumber(v, scanJobs) || scanJobs == 0 || scanJobs > 32) {
+        printError("invalid -j '{}' (expected 1..32)", v);
+        return 1;
+      }
     } else if (opt == "--json") {
       jsonOut = true;
     } else if (opt == "--emu-init") {
@@ -665,12 +687,29 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
           } else {
             hint = t.looksIntraFunction ? "intra-fn" : "func-table";
           }
+          if (t.relative && t.anchor != 0) {
+            hint += std::format(" base={:#x}", t.anchor);
+          }
+          if (t.offsetShift > 0) {
+            hint += std::format(" <<{}", t.offsetShift);
+          }
           print("  table {:#010x}  stride={} n={:<4} uniq={:<4} {:<14} {}",
                 t.tableVa, t.stride, t.count, t.uniqueTargets, t.sectionName, hint);
         }
       }
       return 0;
     }
+
+    auto applyDiscoveredTable = [&](const xdec::analysis::VmTableCandidate& t) {
+      tableAddr = t.tableVa;
+      tableCount = t.count;
+      tableStride = t.stride;
+      tableShift = t.offsetShift;
+      tableSigned = t.signedOffsets;
+      if (t.relative && t.anchor != 0) {
+        baseAddr = t.anchor;
+      }
+    };
 
     if (!disc.dispatchers.empty()) {
       dispatcherAddr = disc.dispatchers.front().va;
@@ -679,15 +718,13 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
         tableCount = disc.dispatchers.front().associatedTableCount;
         for (const auto& t : disc.tables) {
           if (t.tableVa == *tableAddr) {
-            tableStride = t.stride;
+            applyDiscoveredTable(t);
             break;
           }
         }
       }
     } else if (!disc.tables.empty()) {
-      tableAddr = disc.tables.front().tableVa;
-      tableCount = disc.tables.front().count;
-      tableStride = disc.tables.front().stride;
+      applyDiscoveredTable(disc.tables.front());
       if (disc.tables.front().looksIntraFunction &&
           disc.tables.front().suggestedDispatcherVa != 0) {
         dispatcherAddr = disc.tables.front().suggestedDispatcherVa;
@@ -735,6 +772,8 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
   xdec::analysis::VmAnalysisResult result;
   std::unordered_map<uint64_t, std::vector<int64_t>> handlerCtxPtrOffsets;
   std::unordered_map<uint64_t, std::vector<uint8_t>> handlerTagCandidates;
+  std::string directVpcRegName;
+  std::string directTableRegName;
 
   xdec::decompile::DriverOptions driverOpts = session->driverOptions();
   driverOpts.target = xdec::il::Maturity::Vars;
@@ -749,6 +788,7 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
   auto readHandlerTable = [&]() -> std::vector<std::pair<uint64_t, uint64_t>> {
     std::vector<std::pair<uint64_t, uint64_t>> rawSlots;
     const uint64_t base = baseAddr.value_or(*tableAddr);
+    const bool isSigned = tableSigned.value_or(tableStride == 4);
     rawSlots.reserve(static_cast<std::size_t>(tableCount));
     for (uint64_t idx = 0; idx < tableCount; ++idx) {
       const uint64_t slotVa = *tableAddr + idx * tableStride;
@@ -760,7 +800,7 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
           targetVa |= static_cast<uint64_t>(static_cast<uint8_t>(bytes[b]))
                       << (b * 8);
         }
-      } else {
+      } else if (tableStride == 4) {
         std::array<std::byte, 4> bytes{};
         if (!reader(slotVa, std::span<std::byte>(bytes))) continue;
         uint32_t raw = 0;
@@ -768,8 +808,27 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
           raw |= static_cast<uint32_t>(static_cast<uint8_t>(bytes[b]))
                  << (b * 8);
         }
-        targetVa = static_cast<uint64_t>(
-            static_cast<int64_t>(base) + static_cast<int32_t>(raw));
+        const int64_t off = isSigned
+                                ? (static_cast<int64_t>(static_cast<int32_t>(raw)) << tableShift)
+                                : static_cast<int64_t>(static_cast<uint64_t>(raw) << tableShift);
+        targetVa = static_cast<uint64_t>(static_cast<int64_t>(base) + off);
+      } else if (tableStride == 2) {
+        std::array<std::byte, 2> bytes{};
+        if (!reader(slotVa, std::span<std::byte>(bytes))) continue;
+        const uint16_t raw = static_cast<uint16_t>(static_cast<uint8_t>(bytes[0])) |
+                             static_cast<uint16_t>(static_cast<uint16_t>(static_cast<uint8_t>(bytes[1])) << 8);
+        const int64_t off = isSigned
+                                ? (static_cast<int64_t>(static_cast<int16_t>(raw)) << tableShift)
+                                : static_cast<int64_t>(static_cast<uint64_t>(raw) << tableShift);
+        targetVa = static_cast<uint64_t>(static_cast<int64_t>(base) + off);
+      } else if (tableStride == 1) {
+        std::array<std::byte, 1> bytes{};
+        if (!reader(slotVa, std::span<std::byte>(bytes))) continue;
+        const uint8_t raw = static_cast<uint8_t>(bytes[0]);
+        const int64_t off = isSigned
+                                ? (static_cast<int64_t>(static_cast<int8_t>(raw)) << tableShift)
+                                : static_cast<int64_t>(static_cast<uint64_t>(raw) << tableShift);
+        targetVa = static_cast<uint64_t>(static_cast<int64_t>(base) + off);
       }
       if (targetVa == 0 || (driverOpts.memory.executable &&
                             !driverOpts.memory.isExecutable(targetVa))) {
@@ -802,52 +861,91 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
     handlerOpts.sealUnresolvedBranches = true;
     handlerOpts.maxTotalEntries = 64;
     handlerOpts.maxDiscoveryPerBranch = 16;
+    handlerOpts.maxBlocks = 64;
+    handlerOpts.maxInsnsPerBlock = 256;
+    handlerOpts.pathExplore.enabled = false;
+    handlerOpts.guidedSym.enabled = false;
 
-    std::unordered_map<uint64_t, xdec::analysis::VmHandlerMatch> cache;
-    std::unordered_map<uint32_t, uint32_t> rfRegVotes;
-    std::unordered_map<uint32_t, uint32_t> ctxRegVotes;
-    std::unordered_map<int64_t, uint32_t> scaleVotes;
+    std::vector<uint64_t> uniqueVas;
+    uniqueVas.reserve(slots.size());
+    std::unordered_set<uint64_t> seenUnique;
+    for (const auto& [idx, tva] : slots) {
+      if (seenUnique.insert(tva).second) {
+        uniqueVas.push_back(tva);
+      }
+    }
+
+    struct HandlerScanOutcome {
+      xdec::analysis::VmHandlerMatch match;
+      std::vector<std::pair<uint32_t, bool>> storeBaseVotes;  // (regIdx, isFixed)
+      std::vector<uint32_t> vpcRegVotes;
+      std::vector<uint32_t> tableLoadRegVotes;
+    };
+    std::vector<HandlerScanOutcome> outcomes(uniqueVas.size());
     const auto& archRegs = engine.program().registers;
 
-    for (const auto& [idx, targetVa] : slots) {
-      auto [it, inserted] = cache.try_emplace(targetVa);
-      if (inserted) {
-        xdec::decompile::DriverOptions perHandlerOpts = handlerOpts;
-        perHandlerOpts.isTailCall = [&allTableVas, targetVa](uint64_t /*from*/,
-                                                             uint64_t tgt) {
-          return tgt != targetVa && allTableVas.contains(tgt);
-        };
-        auto res = xdec::decompile::decompile(engine, reader, targetVa,
-                                              registry, perHandlerOpts);
-        if (res && res->function) {
-          it->second = xdec::analysis::analyzeVmHandlerFunction(*res->function);
-          if (cache.size() <= 64) {
-            if (auto sit = it->second.bindings.offsets.find("scale");
-                sit != it->second.bindings.offsets.end() && sit->second > 0) {
-              ++scaleVotes[sit->second];
-            }
-            // Vote on EntryReg bases used by indexed vs fixed stores for
-            // direct-threaded `--emu-probe` spec inference.
-            for (const xdec::il::BlockId bid : res->function->blockHandles()) {
-              for (const xdec::il::OpId oid : res->function->block(bid).ops) {
-                const xdec::il::Op& op = res->function->op(oid);
-                if (op.code != xdec::il::OpCode::Store) continue;
-                const auto ops = res->function->operands(op);
-                if (ops.empty()) continue;
+    auto scanOne = [&](std::size_t uIdx) {
+      const uint64_t targetVa = uniqueVas[uIdx];
+      xdec::decompile::DriverOptions perHandlerOpts = handlerOpts;
+      perHandlerOpts.isTailCall = [&allTableVas, targetVa](uint64_t /*from*/,
+                                                           uint64_t tgt) {
+        return tgt != targetVa && allTableVas.contains(tgt);
+      };
+      auto res = xdec::decompile::decompile(engine, reader, targetVa,
+                                            registry, perHandlerOpts);
+      if (res && res->function) {
+        outcomes[uIdx].match =
+            xdec::analysis::analyzeVmHandlerFunction(*res->function);
+        if (uIdx < 64) {
+          for (const xdec::il::BlockId bid : res->function->blockHandles()) {
+            for (const xdec::il::OpId oid : res->function->block(bid).ops) {
+              const xdec::il::Op& op = res->function->op(oid);
+              const auto ops = res->function->operands(op);
+              if (op.code == xdec::il::OpCode::Load && op.type.bits() == 64 &&
+                  !ops.empty()) {
                 const xdec::il::Expr& ae = res->function->expr(ops[0]);
-                if (ae.op == xdec::il::ExprOp::Add && ae.operandCount == 2) {
-                  const xdec::il::Expr& b0 = res->function->expr(ae.operands[0]);
-                  uint64_t c = 0;
-                  if (b0.op == xdec::il::ExprOp::EntryReg) {
-                    const uint32_t ridx = static_cast<uint32_t>(b0.immediate);
-                    if (res->function->asConstant(ae.operands[1], c)) {
-                      if (ridx < archRegs.size() &&
-                          archRegs.nameOf(xdec::il::RegId{ridx}) != "sp") {
-                        ++ctxRegVotes[ridx];
-                      }
-                    } else {
-                      ++rfRegVotes[ridx];
-                    }
+                uint64_t c = 0;
+                if (ae.op == xdec::il::ExprOp::Add && ae.operandCount == 2 &&
+                    res->function->expr(ae.operands[0]).op == xdec::il::ExprOp::EntryReg &&
+                    !res->function->asConstant(ae.operands[1], c)) {
+                  const uint32_t tr =
+                      static_cast<uint32_t>(res->function->expr(ae.operands[0]).immediate);
+                  if (tr < archRegs.size() &&
+                      archRegs.nameOf(xdec::il::RegId{tr}) != "sp") {
+                    outcomes[uIdx].tableLoadRegVotes.push_back(tr);
+                  }
+                }
+                continue;
+              }
+              if (op.code != xdec::il::OpCode::Store || ops.empty()) continue;
+              const xdec::il::Expr& ae = res->function->expr(ops[0]);
+              if (ae.op == xdec::il::ExprOp::Add && ae.operandCount == 2) {
+                const xdec::il::Expr& b0 = res->function->expr(ae.operands[0]);
+                uint64_t c = 0;
+                if (b0.op == xdec::il::ExprOp::EntryReg) {
+                  const uint32_t ridx = static_cast<uint32_t>(b0.immediate);
+                  const bool isFixed =
+                      res->function->asConstant(ae.operands[1], c);
+                  if (!isFixed ||
+                      (ridx < archRegs.size() &&
+                       archRegs.nameOf(xdec::il::RegId{ridx}) != "sp")) {
+                    outcomes[uIdx].storeBaseVotes.emplace_back(ridx, isFixed);
+                  }
+                }
+              }
+              if (ops.size() >= 2) {
+                const xdec::il::Expr& ve = res->function->expr(ops[1]);
+                uint64_t step = 0;
+                if (ve.op == xdec::il::ExprOp::Add && ve.operandCount == 2 &&
+                    res->function->expr(ve.operands[0]).op == xdec::il::ExprOp::EntryReg &&
+                    res->function->asConstant(ve.operands[1], step) &&
+                    (step == 8 || step == 12 || step == 16 || step == 24 ||
+                     step == 32 || step == 48 || step == 64)) {
+                  const uint32_t vr =
+                      static_cast<uint32_t>(res->function->expr(ve.operands[0]).immediate);
+                  if (vr < archRegs.size() &&
+                      archRegs.nameOf(xdec::il::RegId{vr}) != "sp") {
+                    outcomes[uIdx].vpcRegVotes.push_back(vr);
                   }
                 }
               }
@@ -855,7 +953,87 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
           }
         }
       }
-      const auto& m = it->second;
+    };
+
+    const std::size_t workerCount = std::min<std::size_t>(
+        static_cast<std::size_t>(scanJobs), uniqueVas.size());
+    if (workerCount <= 1) {
+      for (std::size_t u = 0; u < uniqueVas.size(); ++u) {
+        scanOne(u);
+      }
+    } else {
+      std::atomic<std::size_t> nextIdx{0};
+      std::vector<std::thread> workers;
+      workers.reserve(workerCount);
+      for (std::size_t w = 0; w < workerCount; ++w) {
+        workers.emplace_back([&]() {
+          while (true) {
+            const std::size_t u = nextIdx.fetch_add(1, std::memory_order_relaxed);
+            if (u >= uniqueVas.size()) break;
+            scanOne(u);
+          }
+        });
+      }
+      for (auto& th : workers) {
+        th.join();
+      }
+    }
+
+    std::unordered_map<uint64_t, std::size_t> vaToOutcome;
+    vaToOutcome.reserve(uniqueVas.size());
+    std::unordered_map<uint32_t, uint32_t> rfRegVotes;
+    std::unordered_map<uint32_t, uint32_t> ctxRegVotes;
+    std::unordered_map<uint32_t, uint32_t> vpcRegVotes;
+    std::unordered_map<uint32_t, uint32_t> tblRegVotes;
+    std::unordered_map<int64_t, uint32_t> scaleVotes;
+    for (std::size_t u = 0; u < uniqueVas.size(); ++u) {
+      vaToOutcome.emplace(uniqueVas[u], u);
+      if (u < 64) {
+        if (auto sit = outcomes[u].match.bindings.offsets.find("scale");
+            sit != outcomes[u].match.bindings.offsets.end() && sit->second > 0) {
+          ++scaleVotes[sit->second];
+        }
+        for (const auto& [ridx, isFixed] : outcomes[u].storeBaseVotes) {
+          if (isFixed) {
+            ++ctxRegVotes[ridx];
+          } else {
+            ++rfRegVotes[ridx];
+          }
+        }
+        for (const uint32_t vr : outcomes[u].vpcRegVotes) {
+          ++vpcRegVotes[vr];
+        }
+        for (const uint32_t tr : outcomes[u].tableLoadRegVotes) {
+          ++tblRegVotes[tr];
+        }
+      }
+    }
+    auto pickBestVote = [](const std::unordered_map<uint32_t, uint32_t>& m,
+                           std::optional<uint32_t> exclude = std::nullopt)
+        -> std::optional<uint32_t> {
+      std::optional<uint32_t> best;
+      uint32_t bestCnt = 0;
+      for (const auto& [k, cnt] : m) {
+        if (exclude.has_value() && k == *exclude) continue;
+        if (cnt > bestCnt) {
+          bestCnt = cnt;
+          best = k;
+        }
+      }
+      return best;
+    };
+    const auto bestRfRegForTbl = pickBestVote(rfRegVotes);
+    if (const auto bestVpc = pickBestVote(vpcRegVotes);
+        bestVpc.has_value() && *bestVpc < archRegs.size()) {
+      directVpcRegName = std::string(archRegs.nameOf(xdec::il::RegId{*bestVpc}));
+    }
+    if (const auto bestTbl = pickBestVote(tblRegVotes, bestRfRegForTbl);
+        bestTbl.has_value() && *bestTbl < archRegs.size()) {
+      directTableRegName = std::string(archRegs.nameOf(xdec::il::RegId{*bestTbl}));
+    }
+
+    for (const auto& [idx, targetVa] : slots) {
+      const auto& m = outcomes[vaToOutcome.at(targetVa)].match;
       if (m.kind == xdec::analysis::VmHandlerKind::DispatcherOverhead) {
         ++result.overhead;
       } else if (m.kind == xdec::analysis::VmHandlerKind::Unknown) {
@@ -1346,7 +1524,10 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
           entry.match.kind == xdec::analysis::VmHandlerKind::Unknown;
       const bool isVerifiable =
           entry.match.kind == xdec::analysis::VmHandlerKind::RegBinOp ||
-          entry.match.kind == xdec::analysis::VmHandlerKind::RegMove;
+          entry.match.kind == xdec::analysis::VmHandlerKind::RegMove ||
+          (entry.match.kind == xdec::analysis::VmHandlerKind::RegBinOpImm &&
+           !directVpcRegName.empty() &&
+           entry.match.bindings.offsets.contains("imm_off"));
       if (isUnknown && !emuProbe) continue;
       if (!isUnknown && (!emuVerify || !isVerifiable)) continue;
 
@@ -1354,6 +1535,23 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
       auto spec = buildVmEmuProbeSpec(
           result.profile, dispatcherFn, engine, emuBackend,
           std::min<uint64_t>(emuBudget, 4096), allStopAddrs, entry.va, emuTag);
+      if (!directVpcRegName.empty()) {
+        spec.directVpcRegName = directVpcRegName;
+        spec.directTableRegName = directTableRegName;
+        const auto& offs = entry.match.bindings.offsets;
+        if (const auto it = offs.find("dst_idx_off"); it != offs.end()) {
+          spec.directDstIdxOff = it->second;
+        }
+        if (const auto it = offs.find("src1_idx_off"); it != offs.end()) {
+          spec.directSrc1IdxOff = it->second;
+        }
+        if (const auto it = offs.find("src2_idx_off"); it != offs.end()) {
+          spec.directSrc2IdxOff = it->second;
+        }
+        if (const auto it = offs.find("imm_off"); it != offs.end()) {
+          spec.directImmOff = it->second;
+        }
+      }
       if (const auto hit = handlerCtxPtrOffsets.find(entry.va);
           hit != handlerCtxPtrOffsets.end() && !hit->second.empty()) {
         std::vector<int64_t> merged = hit->second;

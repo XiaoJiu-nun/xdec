@@ -290,6 +290,19 @@ class Algebra {
             inner.operands[0]);
       }
     }
+    if (function_.expr(y).op == il::ExprOp::Mul && function_.expr(y).operandCount == 2) {
+      // AArch64 / RISC remainder idiom: `x - (x / d) * d` -> `x % d` (both U and S).
+      const il::Expr mul = function_.expr(y);
+      for (const int arm : {0, 1}) {
+        const il::Expr q = function_.expr(mul.operands[arm]);
+        const il::ExprId d = mul.operands[arm ^ 1];
+        if ((q.op == il::ExprOp::DivU || q.op == il::ExprOp::DivS) && q.operandCount == 2 &&
+            q.operands[0] == x && q.operands[1] == d) {
+          return function_.binary(
+              q.op == il::ExprOp::DivU ? il::ExprOp::RemU : il::ExprOp::RemS, x, d);
+        }
+      }
+    }
     if (const il::ExprId split = simplifyBitSplitSub(function_, expr); split.valid()) {
       return split;
     }
@@ -307,12 +320,74 @@ class Algebra {
       return x;
     }
     uint64_t k2 = 0;
-    if (pred_.constant(y, k2) && function_.expr(x).op == il::ExprOp::Mul) {
+    if (pred_.constant(y, k2) && expr.type.isScalarInteger() && expr.type.bits() > 0 &&
+        expr.type.bits() <= 64) {
+      const unsigned bits = expr.type.bits();
+      const uint64_t allOnesMask = bits == 64 ? ~0ULL : lowMask(bits);
       const il::Expr inner = function_.expr(x);
-      uint64_t k1 = 0;
-      if (pred_.constant(inner.operands[1], k1)) {
-        return function_.binary(il::ExprOp::Mul, inner.operands[0],
-                                function_.constant(expr.type, zeroExtend(k1 * k2, expr.type.bits())));
+      if (inner.op == il::ExprOp::Mul) {
+        uint64_t k1 = 0;
+        if (pred_.constant(inner.operands[1], k1)) {
+          return function_.binary(il::ExprOp::Mul, inner.operands[0],
+                                  function_.constant(expr.type, zeroExtend(k1 * k2, bits)));
+        }
+      }
+      // Affine multiplicative inverse cancellation:
+      //   ((z * k1) ± c1) * k2  ->  z ± (c1 * k2)   when k1 * k2 ≡ 1 (mod 2^w)
+      //   ((z * k1) ± c1) * k2  ->  (±c1 * k2) - z  when k1 * k2 ≡ -1 (mod 2^w)
+      //   (c1 - (z * k1)) * k2  ->  (c1 * k2) ∓ z   when k1 * k2 ≡ ±1 (mod 2^w)
+      if ((inner.op == il::ExprOp::Add || inner.op == il::ExprOp::Sub) &&
+          inner.operandCount == 2) {
+        auto matchAffineTerm = [&](il::ExprId mulNode, il::ExprId constNode,
+                                   bool negZ, bool negC) -> il::ExprId {
+          uint64_t c1 = 0;
+          if (!pred_.constant(constNode, c1)) {
+            return {};
+          }
+          const il::Expr m = function_.expr(mulNode);
+          if (m.op != il::ExprOp::Mul || m.operandCount != 2) {
+            return {};
+          }
+          uint64_t k1 = 0;
+          if (!pred_.constant(m.operands[1], k1)) {
+            return {};
+          }
+          const uint64_t prod = zeroExtend(k1 * k2, bits);
+          if (prod != 1 && prod != allOnesMask) {
+            return {};
+          }
+          const bool flipSign = (prod == allOnesMask);
+          const bool zIsNeg = negZ ^ flipSign;
+          uint64_t cScaled = zeroExtend(c1 * k2, bits);
+          if (negC) {
+            cScaled = zeroExtend(0 - cScaled, bits);
+          }
+          const il::ExprId z = m.operands[0];
+          if (cScaled == 0) {
+            return zIsNeg ? function_.unary(il::ExprOp::Neg, z) : z;
+          }
+          const il::ExprId cExpr = function_.constant(expr.type, cScaled);
+          return zIsNeg ? function_.binary(il::ExprOp::Sub, cExpr, z)
+                        : function_.binary(il::ExprOp::Add, z, cExpr);
+        };
+        if (inner.op == il::ExprOp::Add) {
+          if (const il::ExprId r = matchAffineTerm(inner.operands[0], inner.operands[1],
+                                                   false, false);
+              r.valid()) {
+            return r;
+          }
+        } else {
+          if (const il::ExprId r = matchAffineTerm(inner.operands[0], inner.operands[1],
+                                                   false, true);
+              r.valid()) {
+            return r;
+          }
+          if (const il::ExprId r = matchAffineTerm(inner.operands[1], inner.operands[0],
+                                                   true, false);
+              r.valid()) {
+            return r;
+          }
+        }
       }
     }
     return unchanged(expr);

@@ -45,6 +45,7 @@ struct LinearDag {
   unsigned bits = 0;
   std::vector<il::ExprId> leaves;
   std::unordered_map<uint32_t, unsigned> leafIndex;
+  std::unordered_set<uint32_t> opaqueLeaves;
   bool pureBitwiseRoot = false;
   bool hasMixedOps = false;
   std::size_t visitedOps = 0;

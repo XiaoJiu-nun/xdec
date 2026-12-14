@@ -69,6 +69,20 @@ struct VmEmuProbeSpec {
   /// Base instruction word bits (e.g. opcode bits) OR'd with synthetic operands.
   uint64_t insnWordBase = 0;
 
+  /// Optional direct-threaded flat bytecode probing mode:
+  ///   - `directVpcRegName`: host register holding the bytecode cursor (`vPC`)
+  ///   - `directTableRegName`: optional host register holding the dispatch table
+  ///     (seeded with sentinel stop addresses so tail dispatch terminates cleanly)
+  ///   - `direct*Off`: per-handler byte offsets inside `[vPC + off]`
+  std::string directVpcRegName;
+  std::string directTableRegName;
+  std::optional<int64_t> directDstIdxOff;
+  std::optional<int64_t> directSrc1IdxOff;
+  std::optional<int64_t> directSrc2IdxOff;
+  std::optional<int64_t> directImmOff;
+  uint32_t directRegIdxBytes = 1;
+  uint32_t directImmBytes = 8;
+
   /// Addresses where handler execution is considered finished (e.g. dispatcher
   /// loop head, other handler entries).
   std::unordered_set<uint64_t> stopAddresses;

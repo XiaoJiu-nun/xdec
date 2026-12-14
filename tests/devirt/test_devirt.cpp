@@ -625,3 +625,174 @@ TEST_CASE("specializeVmDispatcherIL eliminates CFF state slot dispatches and adv
   }
   CHECK(condBranches == 0);
 }
+
+TEST_CASE("VmBytecodeLifter lifts variable-width byte-offset direct-threaded bytecode",
+          "[devirt][vm-lifter]") {
+  // Construct a synthetic 3-opcode direct-threaded VM:
+  //   op 0 (16B): R[b2] = R[b5] + *(u64*)(vPC + 8)   (RegBinOpImm Add)
+  //   op 1 (32B): R[b2] = R[b5] + R[b6]              (RegBinOp Add, 32-byte insn)
+  //   op 2 (16B): VmRet
+  xdec::analysis::VmAnalysisResult vm;
+  {
+    xdec::analysis::VmAnalyzedEntry e0;
+    e0.opcode = 0;
+    e0.match.kind = xdec::analysis::VmHandlerKind::RegBinOpImm;
+    e0.match.aluOp = il::ExprOp::Add;
+    e0.match.bindings.offsets["imm_off"] = 8;
+    vm.entries.push_back(std::move(e0));
+
+    xdec::analysis::VmAnalyzedEntry e1;
+    e1.opcode = 1;
+    e1.match.kind = xdec::analysis::VmHandlerKind::RegBinOp;
+    e1.match.aluOp = il::ExprOp::Add;
+    vm.entries.push_back(std::move(e1));
+
+    xdec::analysis::VmAnalyzedEntry e2;
+    e2.opcode = 2;
+    e2.match.kind = xdec::analysis::VmHandlerKind::VmRet;
+    vm.entries.push_back(std::move(e2));
+  }
+
+  // Encode 3 instructions (16 + 32 + 16 = 64 bytes) at VA 0x5000:
+  //   0x5000 (16B): op=0, dst=r0, src1=r0, imm=10  -> r0 = r0 + 10
+  //   0x5010 (32B): op=1, dst=r0, src1=r0, src2=r1 -> r0 = r0 + r1
+  //   0x5030 (16B): op=2                           -> ret r0
+  std::vector<uint8_t> bc(64, 0);
+  // insn 0 @ +0 (16B)
+  bc[0] = 0; bc[1] = 0;  // opcode 0
+  bc[2] = 0;             // dst = r0
+  bc[5] = 0;             // src1 = r0
+  bc[8] = 10;            // imm = 10
+  // insn 1 @ +16 (32B)
+  bc[16 + 0] = 1; bc[16 + 1] = 0;  // opcode 1
+  bc[16 + 2] = 0;                  // dst = r0
+  bc[16 + 5] = 0;                  // src1 = r0
+  bc[16 + 6] = 1;                  // src2 = r1
+  // insn 2 @ +48 (16B)
+  bc[48 + 0] = 2; bc[48 + 1] = 0;  // opcode 2 (VmRet)
+
+  xdec::devirt::VmInsnEncoding enc = xdec::devirt::VmBytecodeLifter::inferEncoding(vm);
+  REQUIRE(enc.byteLayout.has_value());
+  enc.byteLayout->opcodeInsnBytes[1] = 32;  // variable-width 32B instruction
+
+  xdec::devirt::VmBytecodeLiftOptions opts;
+  opts.entryVa = 0x5000;
+  opts.virtualRegCount = 4;
+  opts.encoding = enc;
+  opts.rawReader = [&](uint64_t va, std::span<std::byte> out) -> xdec::Result<void> {
+    if (va < 0x5000 || va + out.size() > 0x5000 + bc.size()) {
+      return xdec::err(xdec::DiagCode::UnmappedAddress, "oob");
+    }
+    std::memcpy(out.data(), bc.data() + (va - 0x5000), out.size());
+    return {};
+  };
+
+  auto lifted = xdec::devirt::VmBytecodeLifter::lift(vm, opts);
+  REQUIRE(lifted.hasValue());
+  CHECK(lifted->instructionsLifted == 3);
+
+  std::vector<DiffVector> vecs{
+      DiffVector{{5, 20}, 0, 35},
+      DiffVector{{100, 7}, 0, 117},
+  };
+  REQUIRE(DiffVerifier::verifyAgainstExpected(*lifted->function, vecs, nullptr,
+                                              &lifted->abi)
+              .hasValue());
+
+  // End-to-end: decompile the lifted VM function through the full IL pass
+  // pipeline and verify emitted pseudo-C is produced cleanly alongside
+  // DiffVerifier equivalence.
+  xdec::pass::Registry reg;
+  xdec::passes::registerBuiltinPasses(reg);
+  DecompileFromILOptions decOpts;
+  decOpts.abi = lifted->abi;
+  auto decompiled = decompileFromIL(std::move(lifted->function), reg, decOpts);
+  REQUIRE(decompiled.hasValue());
+  CHECK(!decompiled->cSource.empty());
+  CHECK(decompiled->cSource.find("return") != std::string::npos);
+}
+
+TEST_CASE("VmBytecodeLifter honors per-opcode polymorphic byte offsets and 16B/32B/48B widths",
+          "[devirt][vm-lifter]") {
+  xdec::analysis::VmAnalysisResult vm;
+  {
+    xdec::analysis::VmAnalyzedEntry e0;
+    e0.opcode = 0;
+    e0.match.kind = xdec::analysis::VmHandlerKind::RegBinOpImm;
+    e0.match.aluOp = il::ExprOp::Add;
+    e0.match.bindings.offsets["dst_idx_off"] = 2;
+    e0.match.bindings.offsets["src1_idx_off"] = 6;
+    e0.match.bindings.offsets["imm_off"] = 8;
+    e0.match.bindings.offsets["insn_bytes"] = 16;
+    vm.entries.push_back(std::move(e0));
+
+    xdec::analysis::VmAnalyzedEntry e4;
+    e4.opcode = 4;
+    e4.match.kind = xdec::analysis::VmHandlerKind::RegBinOp;
+    e4.match.aluOp = il::ExprOp::Or;
+    e4.match.bindings.offsets["dst_idx_off"] = 0x1c;
+    e4.match.bindings.offsets["src1_idx_off"] = 0x1b;
+    e4.match.bindings.offsets["src2_idx_off"] = 3;
+    e4.match.bindings.offsets["insn_bytes"] = 32;
+    vm.entries.push_back(std::move(e4));
+
+    xdec::analysis::VmAnalyzedEntry e9;
+    e9.opcode = 9;
+    e9.match.kind = xdec::analysis::VmHandlerKind::RegBinOp;
+    e9.match.aluOp = il::ExprOp::And;
+    e9.match.bindings.offsets["dst_idx_off"] = 3;
+    e9.match.bindings.offsets["src1_idx_off"] = 5;
+    e9.match.bindings.offsets["src2_idx_off"] = 4;
+    e9.match.bindings.offsets["insn_bytes"] = 16;
+    vm.entries.push_back(std::move(e9));
+
+    xdec::analysis::VmAnalyzedEntry e12;
+    e12.opcode = 12;
+    e12.match.kind = xdec::analysis::VmHandlerKind::RegBinOpImm;
+    e12.match.aluOp = il::ExprOp::And;
+    e12.match.bindings.offsets["dst_idx_off"] = 4;
+    e12.match.bindings.offsets["src1_idx_off"] = 8;
+    e12.match.bindings.offsets["imm_off"] = 0x18;
+    e12.match.bindings.offsets["insn_bytes"] = 48;
+    vm.entries.push_back(std::move(e12));
+  }
+
+  // 16B + 32B + 48B + 16B = 112 bytes:
+  //   r2 = r0 + 0x10; r3 = r2 | r1; r2 = r3 & 0xffff; r0 = r2 & r1
+  //   -> simplifies to r1 & 0xffff
+  std::vector<uint8_t> bc(112, 0);
+  bc[0] = 0; bc[2] = 2; bc[6] = 0; bc[8] = 0x10;
+  bc[0x10] = 4; bc[0x10 + 0x1c] = 3; bc[0x10 + 0x1b] = 2; bc[0x10 + 3] = 1;
+  bc[0x30] = 12; bc[0x30 + 4] = 2; bc[0x30 + 8] = 3; bc[0x30 + 0x18] = 0xff; bc[0x30 + 0x19] = 0xff;
+  bc[0x60] = 9; bc[0x60 + 3] = 0; bc[0x60 + 5] = 2; bc[0x60 + 4] = 1;
+
+  xdec::devirt::VmBytecodeLiftOptions opts;
+  opts.entryVa = 0x10000;
+  opts.virtualRegCount = 4;
+  opts.rawReader = [&](uint64_t va, std::span<std::byte> out) -> xdec::Result<void> {
+    if (va < 0x10000 || va + out.size() > 0x10000 + bc.size()) {
+      return xdec::err(xdec::DiagCode::UnmappedAddress, "oob");
+    }
+    std::memcpy(out.data(), bc.data() + (va - 0x10000), out.size());
+    return {};
+  };
+
+  auto lifted = xdec::devirt::VmBytecodeLifter::lift(vm, opts);
+  REQUIRE(lifted.hasValue());
+  CHECK(lifted->instructionsLifted == 4);
+
+  std::vector<DiffVector> vecs{
+      DiffVector{{0x1234, 0x12345678ULL}, 0, 0x5678ULL},
+      DiffVector{{0x9999, 0x0000abcdULL}, 0, 0xabcdULL},
+  };
+  REQUIRE(DiffVerifier::verifyAgainstExpected(*lifted->function, vecs, nullptr, &lifted->abi)
+              .hasValue());
+
+  xdec::pass::Registry reg;
+  xdec::passes::registerBuiltinPasses(reg);
+  DecompileFromILOptions decOpts;
+  decOpts.abi = lifted->abi;
+  auto decompiled = decompileFromIL(std::move(lifted->function), reg, decOpts);
+  REQUIRE(decompiled.hasValue());
+  CHECK(decompiled->cSource.find("0xffff") != std::string::npos);
+}

@@ -33,9 +33,74 @@ namespace {
   }
 }
 
+[[nodiscard]] bool hasMemoryBarrierBetween(const il::Function& function,
+                                           il::BlockId guardBlock, il::OpId defA,
+                                           il::BlockId useBlock, il::OpId defB) {
+  if (!guardBlock.valid() || !useBlock.valid() ||
+      !function.hasBlock(guardBlock) || !function.hasBlock(useBlock)) {
+    return true;
+  }
+  auto isBarrier = [&](il::OpId oid) -> bool {
+    const il::OpCode c = function.op(oid).code;
+    return c == il::OpCode::Store || c == il::OpCode::Call;
+  };
+  if (guardBlock == useBlock) {
+    bool seenA = false;
+    for (const il::OpId oid : function.block(guardBlock).ops) {
+      if (oid == defA) {
+        seenA = true;
+        continue;
+      }
+      if (oid == defB) {
+        return !seenA;
+      }
+      if (seenA && isBarrier(oid)) {
+        return true;
+      }
+    }
+    return true;
+  }
+  // Require `guardBlock` to be a direct predecessor of `useBlock` so no
+  // intermediate block can mutate memory in between.
+  const auto& preds = function.block(useBlock).predecessors;
+  if (std::find(preds.begin(), preds.end(), guardBlock) == preds.end()) {
+    return true;
+  }
+  bool seenA = false;
+  for (const il::OpId oid : function.block(guardBlock).ops) {
+    if (oid == defA) {
+      seenA = true;
+      continue;
+    }
+    if (seenA && isBarrier(oid)) {
+      return true;
+    }
+  }
+  if (!seenA) {
+    return true;
+  }
+  for (const il::OpId oid : function.block(useBlock).ops) {
+    if (oid == defB) {
+      return false;
+    }
+    if (isBarrier(oid)) {
+      return true;
+    }
+  }
+  return true;
+}
+
 /// Whether two expressions denote the same run-time value, as far as this
-/// analysis needs to know. Same SSA value, or the same expression node.
-[[nodiscard]] bool sameValue(const il::Function& function, il::ExprId a, il::ExprId b) {
+/// analysis needs to know. Same SSA value, same expression node, identical
+/// low-bit masks across 32/64-bit views, or identical stack/memory loads
+/// separated by no intervening store or call.
+[[nodiscard]] bool sameValue(const il::Function& function, il::ExprId a, il::ExprId b,
+                             il::BlockId guardBlock = il::BlockId::invalid(),
+                             il::BlockId useBlock = il::BlockId::invalid(),
+                             unsigned depth = 0) {
+  if (depth > 4) {
+    return false;
+  }
   a = stripWidening(function, a);
   b = stripWidening(function, b);
   if (a == b) {
@@ -43,8 +108,87 @@ namespace {
   }
   const il::Expr& left = function.expr(a);
   const il::Expr& right = function.expr(b);
-  return left.op == il::ExprOp::Value && right.op == il::ExprOp::Value &&
-         left.immediate == right.immediate;
+  if (left.op == il::ExprOp::Value && right.op == il::ExprOp::Value &&
+      left.immediate == right.immediate) {
+    return true;
+  }
+  if (left.op == il::ExprOp::EntryReg && right.op == il::ExprOp::EntryReg &&
+      left.immediate == right.immediate) {
+    return true;
+  }
+  if ((left.op == il::ExprOp::Add || left.op == il::ExprOp::Sub) &&
+      left.op == right.op && left.operandCount == 2 && right.operandCount == 2) {
+    uint64_t ca = 0, cb = 0;
+    if (function.asConstant(left.operands[1], ca) &&
+        function.asConstant(right.operands[1], cb) && ca == cb) {
+      return sameValue(function, left.operands[0], right.operands[0],
+                       guardBlock, useBlock, depth + 1);
+    }
+  }
+  // Match `and:i32(trunc:i32(X), M)` against `and:i64(X, M)` when M fits in
+  // the narrowed width (common when a guard tests `w8 & 0xffff` and the
+  // switch reloads/uses `x9 & 0xffff`).
+  if (left.op == il::ExprOp::And && right.op == il::ExprOp::And &&
+      left.operandCount == 2 && right.operandCount == 2) {
+    uint64_t ma = 0, mb = 0;
+    il::ExprId xa{}, xb{};
+    bool okA = false, okB = false;
+    if (function.asConstant(left.operands[1], ma)) {
+      xa = left.operands[0];
+      okA = true;
+    } else if (function.asConstant(left.operands[0], ma)) {
+      xa = left.operands[1];
+      okA = true;
+    }
+    if (function.asConstant(right.operands[1], mb)) {
+      xb = right.operands[0];
+      okB = true;
+    } else if (function.asConstant(right.operands[0], mb)) {
+      xb = right.operands[1];
+      okB = true;
+    }
+    if (okA && okB && ma == mb && ma != 0) {
+      auto stripSafeTrunc = [&](il::ExprId e) -> il::ExprId {
+        e = stripWidening(function, e);
+        const il::Expr& ex = function.expr(e);
+        if (ex.op == il::ExprOp::Trunc && ex.operandCount == 1 &&
+            ex.type.isScalarInteger() && ex.type.bits() < 64 &&
+            (ma >> ex.type.bits()) == 0) {
+          return ex.operands[0];
+        }
+        return e;
+      };
+      return sameValue(function, stripSafeTrunc(xa), stripSafeTrunc(xb),
+                       guardBlock, useBlock, depth + 1);
+    }
+  }
+  // Match two loads from the exact same address with no intervening memory
+  // barrier (e.g. stack-slot reload of a switch index right after its guard).
+  if (guardBlock.valid() && useBlock.valid() &&
+      left.op == il::ExprOp::Value && right.op == il::ExprOp::Value) {
+    const il::ValueId va{static_cast<uint32_t>(left.immediate)};
+    const il::ValueId vb{static_cast<uint32_t>(right.immediate)};
+    if (function.hasValue(va) && function.hasValue(vb)) {
+      const il::OpId opA = function.value(va).definition;
+      const il::OpId opB = function.value(vb).definition;
+      if (function.hasOp(opA) && function.hasOp(opB)) {
+        const il::Op& defA = function.op(opA);
+        const il::Op& defB = function.op(opB);
+        if (defA.code == il::OpCode::Load && defB.code == il::OpCode::Load &&
+            defA.type.bits() == defB.type.bits()) {
+          const auto opsA = function.operands(defA);
+          const auto opsB = function.operands(defB);
+          if (!opsA.empty() && !opsB.empty() &&
+              sameValue(function, opsA[0], opsB[0],
+                        il::BlockId::invalid(), il::BlockId::invalid(), depth + 1) &&
+              !hasMemoryBarrierBetween(function, guardBlock, opA, useBlock, opB)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /// An unsigned comparison of `index` against a constant, as the condition
@@ -60,9 +204,10 @@ struct Comparison {
   uint64_t constant = 0;
 };
 
-[[nodiscard]] std::optional<Comparison> readComparison(const il::Function& function,
-                                                       il::ExprId condition,
-                                                       il::ExprId index) {
+[[nodiscard]] std::optional<Comparison> readComparison(
+    const il::Function& function, il::ExprId condition, il::ExprId index,
+    il::BlockId guardBlock = il::BlockId::invalid(),
+    il::BlockId useBlock = il::BlockId::invalid()) {
   const il::Expr& expr = function.expr(condition);
   if (expr.op != il::ExprOp::CmpLtU && expr.op != il::ExprOp::CmpLeU) {
     // Signed comparisons are deliberately not read. A signed guard admits
@@ -75,12 +220,12 @@ struct Comparison {
   }
   Comparison out;
   out.orEqual = expr.op == il::ExprOp::CmpLeU;
-  if (sameValue(function, expr.operands[0], index) &&
+  if (sameValue(function, expr.operands[0], index, guardBlock, useBlock) &&
       function.asConstant(expr.operands[1], out.constant)) {
     out.indexOnLeft = true;
     return out;
   }
-  if (sameValue(function, expr.operands[1], index) &&
+  if (sameValue(function, expr.operands[1], index, guardBlock, useBlock) &&
       function.asConstant(expr.operands[0], out.constant)) {
     out.indexOnLeft = false;
     return out;
@@ -1032,7 +1177,7 @@ std::optional<uint64_t> boundOnIndex(const il::Function& function,
       continue;
     }
     const std::optional<Comparison> comparison =
-        readComparison(function, operands[0], index);
+        readComparison(function, operands[0], index, block, dispatch);
     if (!comparison.has_value()) {
       continue;
     }

@@ -1127,12 +1127,24 @@ int commandCallees(std::string_view path, std::string_view query,
   }
 
   uint64_t endVa = startVa + 0x4000;
+  if (const auto* reg = image.memory().regionAt(startVa); reg != nullptr) {
+    endVa = std::min(endVa, reg->endVa());
+  }
   if (const auto* sym = image.symbolAt(startVa); sym != nullptr && sym->size != 0) {
     endVa = startVa + sym->size;
-  } else if (machoMeta != nullptr) {
-    if (const auto b = machoMeta->functionBoundsAt(image, startVa);
-        b.has_value() && b->first == startVa && b->second > startVa) {
-      endVa = std::min(endVa, b->second);
+  } else {
+    if (machoMeta != nullptr) {
+      if (const auto b = machoMeta->functionBoundsAt(image, startVa);
+          b.has_value() && b->first == startVa && b->second > startVa) {
+        endVa = std::min(endVa, b->second);
+      }
+    }
+    // Never bleed across the entry of a subsequent defined function symbol.
+    for (const auto& nextSym : image.symbols()) {
+      if (nextSym.defined && nextSym.kind == xdec::binary::SymbolKind::Function &&
+          nextSym.va > startVa && nextSym.va < endVa) {
+        endVa = nextSym.va;
+      }
     }
   }
 

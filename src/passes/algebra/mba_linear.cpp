@@ -30,6 +30,10 @@ void collectLinearLeaves(const il::Function& fn, il::ExprId id, bool inBitwise,
   if (!seen.insert(key).second) {
     return;
   }
+  if (dag.opaqueLeaves.contains(id.index())) {
+    (void)dag.addOrGetLeaf(id, maxVars);
+    return;
+  }
   const il::Expr& e = fn.expr(id);
   if (e.type != dag.type) {
     (void)dag.addOrGetLeaf(id, maxVars);
@@ -150,8 +154,8 @@ uint64_t evalLinearNode(
     uint64_t cval = 0;
     const bool isConst = fn.asConstant(id, cval);
     const bool isLeafHere =
-        isConst
-            ? true  // non-uniform const in leafIndex: bind consistently everywhere!
+        isConst || dag.opaqueLeaves.contains(id.index())
+            ? true  // non-uniform const or abstracted repeated sub-expression
             : (inBitwise ||
                (e.op != il::ExprOp::Add && e.op != il::ExprOp::Sub &&
                 e.op != il::ExprOp::Neg && e.op != il::ExprOp::Not &&
@@ -292,11 +296,62 @@ void collectAllMbaConstants(const il::Function& fn, il::ExprId id, il::Type ty,
     return id;
   }
   const unsigned bits = ty.bits();
+  if (e.op == il::ExprOp::And || e.op == il::ExprOp::Or || e.op == il::ExprOp::Xor) {
+    // 1. Factor `(x << k) op C` -> `(x op (C >> k)) << k` when the low `k` bits
+    //    of `C` are zero (bit-exact identity for And/Or/Xor), exposing `x` as a
+    //    shared leaf with unshifted occurrences of `x` in the surrounding MBA.
+    for (const int arm : {0, 1}) {
+      uint64_t cval = 0;
+      if (!fn.asConstant(e.operands[arm], cval)) {
+        continue;
+      }
+      const il::Expr other = fn.expr(e.operands[arm ^ 1]);
+      uint64_t amt = 0;
+      if (other.op == il::ExprOp::Shl && other.type == ty &&
+          fn.asConstant(other.operands[1], amt) && amt > 0 && amt < bits) {
+        const uint64_t m = modWidth(cval, bits);
+        if ((m & lowMask(static_cast<unsigned>(amt))) == 0) {
+          const uint64_t shiftedC = m >> amt;
+          const il::ExprId newInner =
+              fn.binary(e.op, other.operands[0], fn.constant(ty, shiftedC));
+          const il::ExprId shifted = fn.binary(il::ExprOp::Shl, newInner, other.operands[1]);
+          const il::ExprId unified = unifyShiftedMasks(fn, shifted, ty, allConsts, memo);
+          memo.emplace(id.index(), unified);
+          return unified;
+        }
+      }
+    }
+    // 2. Unify complementary constant pairs (`C` and `~C`) inside bitwise ops:
+    //    if both `m` and `~m` appear in `allConsts` and `~m < m`, rewrite `m`
+    //    to `Not(~m)` so both occurrences share a single constant leaf.
+    il::Expr rebuilt = e;
+    bool changed = false;
+    for (unsigned i = 0; i < e.operandCount; ++i) {
+      uint64_t cval = 0;
+      if (fn.asConstant(e.operands[i], cval)) {
+        const uint64_t m = modWidth(cval, bits);
+        const uint64_t inv = modWidth(~m, bits);
+        if (inv < m && std::find(allConsts.begin(), allConsts.end(), inv) != allConsts.end()) {
+          rebuilt.operands[i] = fn.unary(il::ExprOp::Not, fn.constant(ty, inv));
+          changed = true;
+          continue;
+        }
+      }
+      const il::ExprId next = unifyShiftedMasks(fn, e.operands[i], ty, allConsts, memo);
+      changed |= (next != e.operands[i]);
+      rebuilt.operands[i] = next;
+    }
+    const il::ExprId out = changed ? fn.intern(rebuilt) : id;
+    memo.emplace(id.index(), out);
+    return out;
+  }
   if (e.op == il::ExprOp::Shl) {
     uint64_t amt = 0;
     if (fn.asConstant(e.operands[1], amt) && amt > 0 && amt < bits) {
       const il::Expr inner = fn.expr(e.operands[0]);
-      if (inner.op == il::ExprOp::And && inner.type == ty) {
+      if ((inner.op == il::ExprOp::And || inner.op == il::ExprOp::Or ||
+           inner.op == il::ExprOp::Xor) &&
+          inner.type == ty) {
         const uint64_t keepMask = lowMask(bits - static_cast<unsigned>(amt));
         for (const int arm : {0, 1}) {
           uint64_t maskVal = 0;
@@ -306,9 +361,18 @@ void collectAllMbaConstants(const il::Function& fn, il::ExprId id, il::Type ty,
           maskVal = modWidth(maskVal, bits);
           for (const uint64_t fullC : allConsts) {
             if (fullC != maskVal && (fullC & keepMask) == (maskVal & keepMask)) {
-              const il::ExprId newAnd =
-                  fn.binary(il::ExprOp::And, inner.operands[arm ^ 1], fn.constant(ty, fullC));
-              const il::ExprId rebuilt = fn.binary(il::ExprOp::Shl, newAnd, e.operands[1]);
+              const il::ExprId newOp =
+                  fn.binary(inner.op, inner.operands[arm ^ 1], fn.constant(ty, fullC));
+              const il::ExprId rebuilt = fn.binary(il::ExprOp::Shl, newOp, e.operands[1]);
+              memo.emplace(id.index(), rebuilt);
+              return rebuilt;
+            }
+            const uint64_t invC = modWidth(~fullC, bits);
+            if ((invC & keepMask) == (maskVal & keepMask)) {
+              const il::ExprId newOp =
+                  fn.binary(inner.op, inner.operands[arm ^ 1],
+                            fn.unary(il::ExprOp::Not, fn.constant(ty, fullC)));
+              const il::ExprId rebuilt = fn.binary(il::ExprOp::Shl, newOp, e.operands[1]);
               memo.emplace(id.index(), rebuilt);
               return rebuilt;
             }
@@ -369,6 +433,41 @@ il::ExprId simplifyLinearMba(il::Function& function, il::ExprId id) {
 
   std::unordered_set<uint64_t> seen;
   collectLinearLeaves(function, workId, /*inBitwise=*/false, kMaxLinearVars, dag, seen);
+  if (dag.overflow) {
+    // Fallback when deep multi-var sub-expressions (e.g. a 5-var bitwise DAG
+    // reused twice inside `((x + sub) + ~(x & sub)) + 1`) push total leaves
+    // past `kMaxLinearVars`: abstract repeated compound sub-expressions as
+    // single opaque leaves and retry.
+    std::unordered_map<uint32_t, uint32_t> refCounts;
+    std::vector<il::ExprId> stack{workId};
+    while (!stack.empty() && refCounts.size() < 256) {
+      const il::ExprId cur = stack.back();
+      stack.pop_back();
+      if (!cur.valid()) continue;
+      if (++refCounts[cur.index()] > 1) continue;
+      const il::Expr& ce = function.expr(cur);
+      if (ce.type != ty) continue;
+      for (unsigned i = 0; i < ce.operandCount; ++i) {
+        stack.push_back(ce.operands[i]);
+      }
+    }
+    std::unordered_set<uint32_t> opaqueNodes;
+    for (const auto& [idx, cnt] : refCounts) {
+      if (cnt < 2 || idx == workId.index()) continue;
+      const il::Expr& ce = function.expr(il::ExprId{idx});
+      if (ce.operandCount >= 2 && ce.type == ty) {
+        opaqueNodes.insert(idx);
+      }
+    }
+    if (!opaqueNodes.empty()) {
+      dag = LinearDag{};
+      dag.type = ty;
+      dag.bits = ty.bits();
+      dag.opaqueLeaves = std::move(opaqueNodes);
+      seen.clear();
+      collectLinearLeaves(function, workId, /*inBitwise=*/false, kMaxLinearVars, dag, seen);
+    }
+  }
   if (dag.overflow || dag.visitedOps < 2 || dag.leaves.empty()) {
     return id;
   }

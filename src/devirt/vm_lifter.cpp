@@ -76,6 +76,12 @@ struct DecodedInsn {
   uint64_t va = 0;
   uint64_t word = 0;
   uint64_t opcode = 0;
+  uint32_t insnBytes = 4;
+  uint64_t dstIdx = 0;
+  uint64_t src1Idx = 0;
+  uint64_t src2Idx = 0;
+  uint64_t immVal = 0;
+  bool hasDecodedOperands = false;
   const analysis::VmAnalyzedEntry* handler = nullptr;
   std::optional<uint64_t> targetVa;
   bool isTerminator = false;
@@ -266,6 +272,42 @@ VmInsnEncoding VmBytecodeLifter::inferEncoding(
     enc.immMask = 0;
   }
 
+  // If no packed bitfields were found but handlers read bytecode-stream
+  // immediates at a fixed byte offset (`imm_off`), infer a direct-threaded
+  // byte-offset layout automatically.
+  if (allFields.empty()) {
+    std::unordered_map<int64_t, uint32_t> immOffVotes;
+    for (const auto& entry : vm.entries) {
+      if (const auto it = entry.match.bindings.offsets.find("imm_off");
+          it != entry.match.bindings.offsets.end() && it->second > 0 &&
+          it->second <= 24) {
+        ++immOffVotes[it->second];
+      }
+    }
+    if (!immOffVotes.empty()) {
+      int64_t bestImmOff = 8;
+      uint32_t bestVotes = 0;
+      for (const auto& [off, cnt] : immOffVotes) {
+        if (cnt > bestVotes) {
+          bestVotes = cnt;
+          bestImmOff = off;
+        }
+      }
+      VmByteOffsetLayout bl;
+      bl.immOffset = static_cast<uint32_t>(bestImmOff);
+      bl.defaultInsnBytes =
+          forceWordBytes.has_value() ? *forceWordBytes : 16U;
+      bl.jumpScaleBytes = bl.defaultInsnBytes;
+      for (const auto& entry : vm.entries) {
+        if (const auto sit = entry.match.bindings.offsets.find("insn_bytes");
+            sit != entry.match.bindings.offsets.end() && sit->second > 0) {
+          bl.opcodeInsnBytes[entry.opcode] = static_cast<uint32_t>(sit->second);
+        }
+      }
+      enc.byteLayout = std::move(bl);
+    }
+  }
+
   return enc;
 }
 
@@ -283,10 +325,24 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
 
   const VmInsnEncoding enc =
       options.encoding.has_value() ? *options.encoding : inferEncoding(vm);
-  if (enc.wordBytes != 1 && enc.wordBytes != 2 && enc.wordBytes != 4 &&
-      enc.wordBytes != 8) {
+  const bool useByteLayout = enc.byteLayout.has_value();
+  if (!useByteLayout && enc.wordBytes != 1 && enc.wordBytes != 2 &&
+      enc.wordBytes != 4 && enc.wordBytes != 8) {
     return err(DiagCode::UnsupportedFormat, "unsupported bytecode wordBytes {}",
                enc.wordBytes);
+  }
+  if (useByteLayout) {
+    const auto& bl = *enc.byteLayout;
+    if (bl.defaultInsnBytes == 0 ||
+        (bl.opcodeBytes != 1 && bl.opcodeBytes != 2 && bl.opcodeBytes != 4 &&
+         bl.opcodeBytes != 8) ||
+        (bl.regIndexBytes != 1 && bl.regIndexBytes != 2 &&
+         bl.regIndexBytes != 4) ||
+        (bl.immBytes != 1 && bl.immBytes != 2 && bl.immBytes != 4 &&
+         bl.immBytes != 8)) {
+      return err(DiagCode::UnsupportedFormat,
+                 "unsupported direct-threaded bytecode field width");
+    }
   }
 
   // 1. Decode reachable instruction sequence and discover branch targets.
@@ -299,44 +355,119 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
     worklist.erase(worklist.begin());
     if (decodedMap.contains(curVa)) continue;
 
-    const auto wordOpt = readWord(options, curVa, enc.wordBytes);
-    if (!wordOpt.has_value()) {
-      if (decodedMap.empty()) {
-        return err(DiagCode::UnmappedAddress,
-                   "cannot read VM bytecode at {:#x}", curVa);
-      }
-      continue;
-    }
-
     DecodedInsn insn;
     insn.va = curVa;
-    insn.word = *wordOpt;
-    insn.opcode = (insn.word >> enc.opcodeShift) & enc.opcodeMask;
-    insn.handler = findEntryForOpcode(vm, insn.opcode);
+    uint64_t nextVa = curVa;
+    std::optional<uint64_t> decodedJumpTarget;
 
-    const uint64_t nextVa = curVa + enc.wordBytes;
+    if (useByteLayout) {
+      const auto& bl = *enc.byteLayout;
+      const auto opOpt = readWord(options, curVa + bl.opcodeOffset, bl.opcodeBytes);
+      if (!opOpt.has_value()) {
+        if (decodedMap.empty()) {
+          return err(DiagCode::UnmappedAddress,
+                     "cannot read VM bytecode at {:#x}", curVa);
+        }
+        continue;
+      }
+      insn.opcode = *opOpt;
+      insn.handler = findEntryForOpcode(vm, insn.opcode);
+      uint32_t stepBytes = bl.defaultInsnBytes;
+      if (const auto oit = bl.opcodeInsnBytes.find(insn.opcode);
+          oit != bl.opcodeInsnBytes.end() && oit->second > 0) {
+        stepBytes = oit->second;
+      } else if (insn.handler != nullptr) {
+        if (const auto sit = insn.handler->match.bindings.offsets.find("insn_bytes");
+            sit != insn.handler->match.bindings.offsets.end() && sit->second > 0) {
+          stepBytes = static_cast<uint32_t>(sit->second);
+        }
+      }
+      insn.insnBytes = stepBytes;
+      nextVa = curVa + stepBytes;
+
+      uint32_t dstOff = bl.dstOffset;
+      uint32_t src1Off = bl.src1Offset;
+      uint32_t src2Off = bl.src2Offset;
+      uint32_t immOff = bl.immOffset;
+      if (insn.handler != nullptr) {
+        const auto& offs = insn.handler->match.bindings.offsets;
+        if (const auto it = offs.find("dst_idx_off"); it != offs.end() && it->second >= 0) {
+          dstOff = static_cast<uint32_t>(it->second);
+        }
+        if (const auto it = offs.find("src1_idx_off"); it != offs.end() && it->second >= 0) {
+          src1Off = static_cast<uint32_t>(it->second);
+        }
+        if (const auto it = offs.find("src2_idx_off"); it != offs.end() && it->second >= 0) {
+          src2Off = static_cast<uint32_t>(it->second);
+        }
+        if (const auto it = offs.find("imm_off"); it != offs.end() && it->second >= 0) {
+          immOff = static_cast<uint32_t>(it->second);
+        }
+      }
+      if (auto d = readWord(options, curVa + dstOff, bl.regIndexBytes)) {
+        insn.dstIdx = *d;
+      }
+      if (auto s1 = readWord(options, curVa + src1Off, bl.regIndexBytes)) {
+        insn.src1Idx = *s1;
+      }
+      if (auto s2 = readWord(options, curVa + src2Off, bl.regIndexBytes)) {
+        insn.src2Idx = *s2;
+      }
+      if (auto iv = readWord(options, curVa + immOff, bl.immBytes)) {
+        const uint64_t imask = fullMask(bl.immBytes * 8U);
+        insn.immVal = enc.immSigned
+                          ? static_cast<uint64_t>(signExtendField(*iv, imask))
+                          : (*iv & imask);
+      }
+      insn.hasDecodedOperands = true;
+
+      if (enc.relativeJumpTargets) {
+        const uint64_t basePc = bl.jumpRelativeToCurPc ? curVa : nextVa;
+        const int64_t delta = static_cast<int64_t>(insn.immVal);
+        decodedJumpTarget = static_cast<uint64_t>(
+            static_cast<int64_t>(basePc) +
+            delta * static_cast<int64_t>(bl.jumpScaleBytes));
+      } else {
+        decodedJumpTarget = insn.immVal;
+      }
+    } else {
+      const auto wordOpt = readWord(options, curVa, enc.wordBytes);
+      if (!wordOpt.has_value()) {
+        if (decodedMap.empty()) {
+          return err(DiagCode::UnmappedAddress,
+                     "cannot read VM bytecode at {:#x}", curVa);
+        }
+        continue;
+      }
+      insn.word = *wordOpt;
+      insn.opcode = (insn.word >> enc.opcodeShift) & enc.opcodeMask;
+      insn.handler = findEntryForOpcode(vm, insn.opcode);
+      insn.insnBytes = enc.wordBytes;
+      nextVa = curVa + enc.wordBytes;
+      if (enc.immMask != 0) {
+        const uint64_t rawImm = (insn.word >> enc.immShift) & enc.immMask;
+        if (enc.relativeJumpTargets) {
+          const int64_t delta =
+              enc.immSigned ? signExtendField(rawImm, enc.immMask)
+                            : static_cast<int64_t>(rawImm);
+          decodedJumpTarget = static_cast<uint64_t>(
+              static_cast<int64_t>(nextVa) +
+              delta * static_cast<int64_t>(enc.wordBytes));
+        } else {
+          decodedJumpTarget = rawImm;
+        }
+      }
+    }
+
     const analysis::VmHandlerKind kind =
         insn.handler != nullptr ? insn.handler->match.kind
                                 : analysis::VmHandlerKind::Unknown;
-
-    auto decodeJumpTarget = [&]() -> std::optional<uint64_t> {
-      if (enc.immMask == 0) return std::nullopt;
-      const uint64_t rawImm = (insn.word >> enc.immShift) & enc.immMask;
-      if (enc.relativeJumpTargets) {
-        const int64_t delta =
-            enc.immSigned ? signExtendField(rawImm, enc.immMask)
-                          : static_cast<int64_t>(rawImm);
-        return static_cast<uint64_t>(static_cast<int64_t>(nextVa) +
-                                     delta * static_cast<int64_t>(enc.wordBytes));
-      }
-      return rawImm;
-    };
 
     if (kind == analysis::VmHandlerKind::VmRet) {
       insn.isTerminator = true;
     } else if (kind == analysis::VmHandlerKind::VmJump) {
       insn.isUncondBranch = true;
-      insn.targetVa = decodeJumpTarget();
+      insn.targetVa = decodedJumpTarget;
       if (insn.targetVa.has_value() &&
           decodedMap.size() + worklist.size() < options.maxInstructions) {
         branchTargets.insert(*insn.targetVa);
@@ -344,7 +475,7 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
       }
     } else if (kind == analysis::VmHandlerKind::VmCondJump) {
       insn.isCondBranch = true;
-      insn.targetVa = decodeJumpTarget();
+      insn.targetVa = decodedJumpTarget;
       if (insn.targetVa.has_value() &&
           decodedMap.size() + worklist.size() < options.maxInstructions) {
         branchTargets.insert(*insn.targetVa);
@@ -460,10 +591,17 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
     }
     b.setCurrentVa(insn.va);
 
-    const uint64_t dstIdx = extractField(insn.word, enc.dstField, 0);
-    const uint64_t s1Idx = extractField(insn.word, enc.src1Field, dstIdx);
-    const uint64_t s2Idx = extractField(insn.word, enc.src2Field, 1);
-    const uint64_t immVal = extractImm(insn);
+    const uint64_t dstIdx = insn.hasDecodedOperands
+                                ? insn.dstIdx
+                                : extractField(insn.word, enc.dstField, 0);
+    const uint64_t s1Idx = insn.hasDecodedOperands
+                               ? insn.src1Idx
+                               : extractField(insn.word, enc.src1Field, dstIdx);
+    const uint64_t s2Idx = insn.hasDecodedOperands
+                               ? insn.src2Idx
+                               : extractField(insn.word, enc.src2Field, 1);
+    const uint64_t immVal =
+        insn.hasDecodedOperands ? insn.immVal : extractImm(insn);
 
     const auto kind = insn.handler != nullptr
                           ? insn.handler->match.kind

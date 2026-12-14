@@ -665,18 +665,29 @@ struct PathConstraint {
   return static_cast<uint64_t>(-diff) < aBytes;
 }
 
-[[nodiscard]] bool containsSym(const SymExprPool& pool, SymId root, SymId needle,
-                               unsigned depth = 0) {
-  if (!root.valid() || !needle.valid() || depth > 48) {
+[[nodiscard]] bool containsSym(const SymExprPool& pool, SymId root, SymId needle) {
+  if (!root.valid() || !needle.valid()) {
     return false;
   }
-  if (root == needle) {
-    return true;
-  }
-  const SymNode& n = pool.get(root);
-  for (uint8_t i = 0; i < n.opCount; ++i) {
-    if (containsSym(pool, n.ops[i], needle, depth + 1)) {
+  std::vector<std::pair<SymId, unsigned>> stack;
+  std::unordered_set<uint32_t> visited;
+  stack.emplace_back(root, 0u);
+  visited.insert(root.raw);
+  while (!stack.empty()) {
+    const auto [cur, depth] = stack.back();
+    stack.pop_back();
+    if (cur == needle) {
       return true;
+    }
+    if (depth >= 48 || visited.size() >= 4096) {
+      continue;
+    }
+    const SymNode& n = pool.get(cur);
+    for (uint8_t i = 0; i < n.opCount; ++i) {
+      const SymId child = n.ops[i];
+      if (child.valid() && visited.insert(child.raw).second) {
+        stack.emplace_back(child, depth + 1);
+      }
     }
   }
   return false;
@@ -1654,55 +1665,74 @@ struct SolverContext {
     unsigned width = 64;
   };
 
-  [[nodiscard]] bool evalConcrete(SymId id, std::span<const uint64_t> assignment, EvalVal& out,
-                                  unsigned depth = 0,
-                                  const std::pair<SymId, bool>* forcedCond = nullptr,
-                                  bool allowImageLoad = true) const {
+  [[nodiscard]] bool evalConcrete(
+      SymId id, std::span<const uint64_t> assignment, EvalVal& out, unsigned depth = 0,
+      const std::pair<SymId, bool>* forcedCond = nullptr, bool allowImageLoad = true,
+      std::unordered_map<uint32_t, std::optional<EvalVal>>* memo = nullptr) const {
     if (depth > 96 || !id.valid()) {
       return false;
     }
+    std::unordered_map<uint32_t, std::optional<EvalVal>> localMemo;
+    if (memo == nullptr) {
+      memo = &localMemo;
+    }
+    if (const auto mit = memo->find(id.raw); mit != memo->end()) {
+      if (!mit->second.has_value()) {
+        return false;
+      }
+      out = *mit->second;
+      return true;
+    }
+    auto finish = [&](bool ok) -> bool {
+      if (ok) {
+        (*memo)[id.raw] = out;
+      } else {
+        (*memo)[id.raw] = std::nullopt;
+      }
+      return ok;
+    };
     if (forcedCond != nullptr && forcedCond->first.valid() && id == forcedCond->first) {
       out.width = 1;
       out.value = forcedCond->second ? 1 : 0;
-      return true;
+      return finish(true);
     }
     const SymNode& n = pool.get(id);
     switch (n.kind) {
       case SymKind::Const:
         out.width = n.width;
         out.value = n.imm;
-        return true;
+        return finish(true);
       case SymKind::Var: {
         const auto it = varIndex.find(n.var);
         if (it == varIndex.end() || it->second >= assignment.size()) {
-          return false;
+          return finish(false);
         }
         out.width = n.width;
         out.value = zeroExtend(assignment[it->second], n.width);
-        return true;
+        return finish(true);
       }
       case SymKind::Unary: {
         EvalVal a{};
-        if (!evalConcrete(n.ops[0], assignment, a, depth + 1, forcedCond, allowImageLoad)) {
-          return false;
+        if (!evalConcrete(n.ops[0], assignment, a, depth + 1, forcedCond, allowImageLoad, memo)) {
+          return finish(false);
         }
         out.width = n.width;
-        return evalUnaryConst(n.op, n.width, a.value, out.value);
+        return finish(evalUnaryConst(n.op, n.width, a.value, out.value));
       }
       case SymKind::Binary: {
         EvalVal a{};
         EvalVal b{};
-        if (!evalConcrete(n.ops[0], assignment, a, depth + 1, forcedCond, allowImageLoad) ||
-            !evalConcrete(n.ops[1], assignment, b, depth + 1, forcedCond, allowImageLoad)) {
-          return false;
+        if (!evalConcrete(n.ops[0], assignment, a, depth + 1, forcedCond, allowImageLoad, memo) ||
+            !evalConcrete(n.ops[1], assignment, b, depth + 1, forcedCond, allowImageLoad, memo)) {
+          return finish(false);
         }
         out.width = n.width;
-        return evalBinaryConst(n.op, n.width, a.width, a.value, b.value, out.value);
+        return finish(evalBinaryConst(n.op, n.width, a.width, a.value, b.value, out.value));
       }
       case SymKind::Cast: {
         EvalVal a{};
-        if (!evalConcrete(n.ops[0], assignment, a, depth + 1, forcedCond, allowImageLoad)) {
-          return false;
+        if (!evalConcrete(n.ops[0], assignment, a, depth + 1, forcedCond, allowImageLoad, memo)) {
+          return finish(false);
         }
         out.width = n.width;
         switch (n.op) {
@@ -1710,90 +1740,92 @@ struct SolverContext {
           case il::ExprOp::Trunc:
           case il::ExprOp::Bitcast:
             out.value = zeroExtend(a.value, n.width);
-            return true;
+            return finish(true);
           case il::ExprOp::SExt:
             out.value = signExtendTo(a.value, a.width, n.width);
-            return true;
+            return finish(true);
           case il::ExprOp::Extract:
             out.value = extractBits(a.value, static_cast<unsigned>(n.imm), n.width);
-            return true;
+            return finish(true);
           default:
-            return false;
+            return finish(false);
         }
       }
       case SymKind::Concat: {
         EvalVal hi{};
         EvalVal lo{};
-        if (!evalConcrete(n.ops[0], assignment, hi, depth + 1, forcedCond, allowImageLoad) ||
-            !evalConcrete(n.ops[1], assignment, lo, depth + 1, forcedCond, allowImageLoad)) {
-          return false;
+        if (!evalConcrete(n.ops[0], assignment, hi, depth + 1, forcedCond, allowImageLoad, memo) ||
+            !evalConcrete(n.ops[1], assignment, lo, depth + 1, forcedCond, allowImageLoad, memo)) {
+          return finish(false);
         }
         out.width = n.width;
         out.value = zeroExtend(lo.width >= 64 ? lo.value : ((hi.value << lo.width) | lo.value),
                                n.width);
-        return true;
+        return finish(true);
       }
       case SymKind::Select: {
         EvalVal c{};
-        if (!evalConcrete(n.ops[0], assignment, c, depth + 1, forcedCond, allowImageLoad)) {
-          return false;
+        if (!evalConcrete(n.ops[0], assignment, c, depth + 1, forcedCond, allowImageLoad, memo)) {
+          return finish(false);
         }
         EvalVal chosen{};
         if (!evalConcrete(c.value != 0 ? n.ops[1] : n.ops[2], assignment, chosen, depth + 1,
-                          forcedCond, allowImageLoad)) {
-          return false;
+                          forcedCond, allowImageLoad, memo)) {
+          return finish(false);
         }
         out.width = n.width;
         out.value = chosen.value;
-        return true;
+        return finish(true);
       }
       case SymKind::FlagDef: {
         std::array<il::ConcreteValue, 3> cops{};
         for (uint8_t i = 0; i < n.opCount; ++i) {
           EvalVal fv{};
-          if (!evalConcrete(n.ops[i], assignment, fv, depth + 1, forcedCond, allowImageLoad)) {
-            return false;
+          if (!evalConcrete(n.ops[i], assignment, fv, depth + 1, forcedCond, allowImageLoad,
+                            memo)) {
+            return finish(false);
           }
           cops[i] = il::ConcreteValue{fv.value, 0};
         }
         out.width = 4;
         out.value = il::evalFlagDef(
             n.flagOp, n.width, std::span<const il::ConcreteValue>(cops).subspan(0, n.opCount));
-        return true;
+        return finish(true);
       }
       case SymKind::FlagCond: {
         EvalVal fd{};
-        if (!evalConcrete(n.ops[0], assignment, fd, depth + 1, forcedCond, allowImageLoad)) {
-          return false;
+        if (!evalConcrete(n.ops[0], assignment, fd, depth + 1, forcedCond, allowImageLoad, memo)) {
+          return finish(false);
         }
         out.width = 1;
         out.value = il::evalCondition(n.cc, static_cast<uint8_t>(fd.value)) ? 1 : 0;
-        return true;
+        return finish(true);
       }
       case SymKind::FlagBit: {
         EvalVal fd{};
-        if (!evalConcrete(n.ops[0], assignment, fd, depth + 1, forcedCond, allowImageLoad)) {
-          return false;
+        if (!evalConcrete(n.ops[0], assignment, fd, depth + 1, forcedCond, allowImageLoad, memo)) {
+          return finish(false);
         }
         out.width = 1;
         out.value = ((fd.value >> n.imm) & 1ULL) != 0 ? 1 : 0;
-        return true;
+        return finish(true);
       }
       case SymKind::ImageLoad: {
         if (!allowImageLoad) {
-          return false;
+          return finish(false);
         }
         EvalVal addr{};
-        if (!evalConcrete(n.ops[0], assignment, addr, depth + 1, forcedCond, allowImageLoad)) {
-          return false;
+        if (!evalConcrete(n.ops[0], assignment, addr, depth + 1, forcedCond, allowImageLoad,
+                          memo)) {
+          return finish(false);
         }
         const unsigned bytes = static_cast<unsigned>(n.imm);
         if (bytes == 0 || bytes > 8) {
-          return false;
+          return finish(false);
         }
         std::array<std::byte, 8> buf{};
         if (!reader(addr.value, std::span<std::byte>(buf).subspan(0, bytes))) {
-          return false;
+          return finish(false);
         }
         uint64_t val = 0;
         for (unsigned b = 0; b < bytes; ++b) {
@@ -1801,10 +1833,10 @@ struct SolverContext {
         }
         out.width = n.width;
         out.value = zeroExtend(val, n.width);
-        return true;
+        return finish(true);
       }
     }
-    return false;
+    return finish(false);
   }
 };
 
@@ -2471,16 +2503,36 @@ template <class Fn>
     const il::Function& fn, const SymExprPool& pool, const ByteReader& reader,
     const EntryRegFacts* entryRegs, const GuidedSymSeed& seed,
     const std::unordered_map<uint32_t, uint64_t>& concreteValues,
-    std::optional<il::RegId> spReg, SymId id, uint64_t& outVal, unsigned depth = 0) {
+    std::optional<il::RegId> spReg, SymId id, uint64_t& outVal, unsigned depth = 0,
+    std::unordered_map<uint32_t, std::optional<uint64_t>>* memo = nullptr) {
   if (depth > 96 || !id.valid()) {
     return false;
   }
+  std::unordered_map<uint32_t, std::optional<uint64_t>> localMemo;
+  if (memo == nullptr) {
+    memo = &localMemo;
+  }
+  if (const auto mit = memo->find(id.raw); mit != memo->end()) {
+    if (!mit->second.has_value()) {
+      return false;
+    }
+    outVal = *mit->second;
+    return true;
+  }
+  auto finish = [&](bool ok) -> bool {
+    if (ok) {
+      (*memo)[id.raw] = outVal;
+    } else {
+      (*memo)[id.raw] = std::nullopt;
+    }
+    return ok;
+  };
   static constexpr uint64_t kSyntheticStackBase = 0x7FFF00000000ULL;
   const SymNode& n = pool.get(id);
   switch (n.kind) {
     case SymKind::Const:
       outVal = n.imm;
-      return true;
+      return finish(true);
     case SymKind::Var: {
       if (n.var.kind == SymVarKey::Kind::EntryReg) {
         const il::RegId reg{n.var.id};
@@ -2488,55 +2540,55 @@ template <class Fn>
           const std::string_view name = fn.registers().nameOf(reg);
           if (const auto it = seed.regs.find(std::string{name}); it != seed.regs.end()) {
             outVal = zeroExtend(it->second, n.width);
-            return true;
+            return finish(true);
           }
           if (entryRegs != nullptr) {
             if (const auto v = entryRegs->resolve(name)) {
               outVal = zeroExtend(*v, n.width);
-              return true;
+              return finish(true);
             }
           }
         }
         if (spReg.has_value() && reg == *spReg) {
           outVal = zeroExtend(kSyntheticStackBase, n.width);
-          return true;
+          return finish(true);
         }
         outVal = 0;
-        return true;
+        return finish(true);
       }
       if (n.var.kind == SymVarKey::Kind::Value) {
         if (const auto it = concreteValues.find(n.var.id); it != concreteValues.end()) {
           outVal = zeroExtend(it->second, n.width);
-          return true;
+          return finish(true);
         }
       }
       outVal = 0;
-      return true;
+      return finish(true);
     }
     case SymKind::Unary: {
       uint64_t a = 0;
       if (!evalConcolicConcrete(fn, pool, reader, entryRegs, seed, concreteValues, spReg, n.ops[0],
-                                a, depth + 1)) {
-        return false;
+                                a, depth + 1, memo)) {
+        return finish(false);
       }
-      return evalUnaryConst(n.op, n.width, a, outVal);
+      return finish(evalUnaryConst(n.op, n.width, a, outVal));
     }
     case SymKind::Binary: {
       uint64_t a = 0;
       uint64_t b = 0;
       if (!evalConcolicConcrete(fn, pool, reader, entryRegs, seed, concreteValues, spReg, n.ops[0],
-                                a, depth + 1) ||
+                                a, depth + 1, memo) ||
           !evalConcolicConcrete(fn, pool, reader, entryRegs, seed, concreteValues, spReg, n.ops[1],
-                                b, depth + 1)) {
-        return false;
+                                b, depth + 1, memo)) {
+        return finish(false);
       }
-      return evalBinaryConst(n.op, n.width, pool.get(n.ops[0]).width, a, b, outVal);
+      return finish(evalBinaryConst(n.op, n.width, pool.get(n.ops[0]).width, a, b, outVal));
     }
     case SymKind::Cast: {
       uint64_t a = 0;
       if (!evalConcolicConcrete(fn, pool, reader, entryRegs, seed, concreteValues, spReg, n.ops[0],
-                                a, depth + 1)) {
-        return false;
+                                a, depth + 1, memo)) {
+        return finish(false);
       }
       const unsigned inW = pool.get(n.ops[0]).width;
       switch (n.op) {
@@ -2544,104 +2596,103 @@ template <class Fn>
         case il::ExprOp::Trunc:
         case il::ExprOp::Bitcast:
           outVal = zeroExtend(a, n.width);
-          return true;
+          return finish(true);
         case il::ExprOp::SExt:
           outVal = signExtendTo(a, inW, n.width);
-          return true;
+          return finish(true);
         case il::ExprOp::Extract:
           outVal = extractBits(a, static_cast<unsigned>(n.imm), n.width);
-          return true;
+          return finish(true);
         default:
-          return false;
+          return finish(false);
       }
     }
     case SymKind::Concat: {
       uint64_t hi = 0;
       uint64_t lo = 0;
       if (!evalConcolicConcrete(fn, pool, reader, entryRegs, seed, concreteValues, spReg, n.ops[0],
-                                hi, depth + 1) ||
+                                hi, depth + 1, memo) ||
           !evalConcolicConcrete(fn, pool, reader, entryRegs, seed, concreteValues, spReg, n.ops[1],
-                                lo, depth + 1)) {
-        return false;
+                                lo, depth + 1, memo)) {
+        return finish(false);
       }
       const unsigned loW = pool.get(n.ops[1]).width;
       outVal = zeroExtend(loW >= 64 ? lo : ((hi << loW) | lo), n.width);
-      return true;
+      return finish(true);
     }
     case SymKind::Select: {
       uint64_t c = 0;
-      uint64_t t = 0;
-      uint64_t f = 0;
       if (!evalConcolicConcrete(fn, pool, reader, entryRegs, seed, concreteValues, spReg, n.ops[0],
-                                c, depth + 1) ||
-          !evalConcolicConcrete(fn, pool, reader, entryRegs, seed, concreteValues, spReg, n.ops[1],
-                                t, depth + 1) ||
-          !evalConcolicConcrete(fn, pool, reader, entryRegs, seed, concreteValues, spReg, n.ops[2],
-                                f, depth + 1)) {
-        return false;
+                                c, depth + 1, memo)) {
+        return finish(false);
       }
-      outVal = (c != 0) ? t : f;
-      return true;
+      uint64_t chosen = 0;
+      if (!evalConcolicConcrete(fn, pool, reader, entryRegs, seed, concreteValues, spReg,
+                                c != 0 ? n.ops[1] : n.ops[2], chosen, depth + 1, memo)) {
+        return finish(false);
+      }
+      outVal = chosen;
+      return finish(true);
     }
     case SymKind::FlagDef: {
       std::array<il::ConcreteValue, 3> cops{};
       for (uint8_t i = 0; i < n.opCount; ++i) {
         uint64_t fv = 0;
         if (!evalConcolicConcrete(fn, pool, reader, entryRegs, seed, concreteValues, spReg,
-                                  n.ops[i], fv, depth + 1)) {
-          return false;
+                                  n.ops[i], fv, depth + 1, memo)) {
+          return finish(false);
         }
         cops[i] = il::ConcreteValue{fv, 0};
       }
       outVal = il::evalFlagDef(
           n.flagOp, n.width, std::span<const il::ConcreteValue>(cops).subspan(0, n.opCount));
-      return true;
+      return finish(true);
     }
     case SymKind::FlagCond: {
       uint64_t fd = 0;
       if (!evalConcolicConcrete(fn, pool, reader, entryRegs, seed, concreteValues, spReg, n.ops[0],
-                                fd, depth + 1)) {
-        return false;
+                                fd, depth + 1, memo)) {
+        return finish(false);
       }
       outVal = il::evalCondition(n.cc, static_cast<uint8_t>(fd)) ? 1 : 0;
-      return true;
+      return finish(true);
     }
     case SymKind::FlagBit: {
       uint64_t fd = 0;
       if (!evalConcolicConcrete(fn, pool, reader, entryRegs, seed, concreteValues, spReg, n.ops[0],
-                                fd, depth + 1)) {
-        return false;
+                                fd, depth + 1, memo)) {
+        return finish(false);
       }
       outVal = ((fd >> n.imm) & 1ULL) != 0 ? 1 : 0;
-      return true;
+      return finish(true);
     }
     case SymKind::ImageLoad: {
       uint64_t addr = 0;
       if (!evalConcolicConcrete(fn, pool, reader, entryRegs, seed, concreteValues, spReg, n.ops[0],
-                                addr, depth + 1)) {
-        return false;
+                                addr, depth + 1, memo)) {
+        return finish(false);
       }
       if (const auto sit = seed.memQwords.find(addr); sit != seed.memQwords.end()) {
         outVal = zeroExtend(sit->second, n.width);
-        return true;
+        return finish(true);
       }
       const unsigned bytes = static_cast<unsigned>(n.imm);
       if (bytes == 0 || bytes > 8) {
-        return false;
+        return finish(false);
       }
       std::array<std::byte, 8> buf{};
       if (!reader(addr, std::span<std::byte>(buf).subspan(0, bytes))) {
-        return false;
+        return finish(false);
       }
       uint64_t val = 0;
       for (unsigned b = 0; b < bytes; ++b) {
         val |= static_cast<uint64_t>(buf[b]) << (b * 8);
       }
       outVal = zeroExtend(val, n.width);
-      return true;
+      return finish(true);
     }
   }
-  return false;
+  return finish(false);
 }
 
 // ---------------------------------------------------------------------------
@@ -2941,6 +2992,7 @@ void runConcolicGuided(const il::Function& function, const ByteReader& reader,
 
     while (cur.valid() && state.steps < options.maxConcolicSteps &&
            state.blockVisits(cur) < options.maxConcolicBlockRevisits) {
+      obs::checkpoint("guided-sym-concolic-step");
       state.markVisited(cur);
       ++state.steps;
 

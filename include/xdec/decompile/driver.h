@@ -198,6 +198,13 @@ struct DriverOptions {
   /// legitimate count on purpose, the same role kRoundCeiling plays for
   /// rounds, for entries instead.
   std::size_t maxTotalEntries = 2048;
+  /// Optional hard cap on lifted basic blocks per lifting pass (0 = unlimited).
+  /// Passed down to `spec::LiftRange::maxBlocks` so standalone handler scans
+  /// cannot blow up on corrupted pointers or opaque-predicate mega-CFGs.
+  std::size_t maxBlocks = 0;
+  /// Optional hard cap on instructions decoded per basic block (0 = unlimited).
+  /// Passed down to `spec::LiftRange::maxInsnsPerBlock`.
+  std::size_t maxInsnsPerBlock = 0;
   /// How many not-yet-lifted targets a *single* branch may contribute in one
   /// round, or zero for no limit. Zero by default, and that is not timidity:
   /// a real table of 1351 entries is in this repository's own sample set, and

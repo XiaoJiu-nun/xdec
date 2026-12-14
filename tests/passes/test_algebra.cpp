@@ -1229,4 +1229,87 @@ TEST_CASE("cmn signed flag lowering, SExt range bounds, and reassociated BoolVal
   CHECK(xdec::passes::simplifyAlgebra(f.function, rotSel) == rotExpected);
 }
 
+TEST_CASE("remainder folding, affine inverse, KnownBits opaque compares, and shifted linear MBA",
+          "[passes][algebra]") {
+  Fixture f;
+  const Type u32 = Type::integer(32);
+  const ExprId x32 = f.function.cast(ExprOp::Trunc, u32,
+                                     f.function.entryReg(f.function.registers().find("x0")));
+  const ExprId y32 = f.function.cast(ExprOp::Trunc, u32,
+                                     f.function.entryReg(f.function.registers().find("x1")));
+
+  // 1. AArch64 udiv/sdiv + msub -> RemU / RemS
+  const ExprId udiv = f.function.binary(ExprOp::DivU, x32, y32);
+  const ExprId uremMsub = f.function.binary(
+      ExprOp::Sub, x32, f.function.binary(ExprOp::Mul, udiv, y32));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, uremMsub) ==
+        f.function.binary(ExprOp::RemU, x32, y32));
+
+  const ExprId sdiv = f.function.binary(ExprOp::DivS, x32, y32);
+  const ExprId sremMsub = f.function.binary(
+      ExprOp::Sub, x32, f.function.binary(ExprOp::Mul, y32, sdiv));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, sremMsub) ==
+        f.function.binary(ExprOp::RemS, x32, y32));
+
+  // 2. Affine multiplicative inverse: 3 * 0xaaaaaaab === 1 (mod 2^32), 3 * 0x55555555 === -1
+  const ExprId mul3 = f.function.binary(ExprOp::Mul, x32, f.function.constant(u32, 3u));
+  const ExprId aff = f.function.binary(ExprOp::Add, mul3, f.function.constant(u32, 7u));
+  const ExprId invPos = f.function.binary(ExprOp::Mul, aff, f.function.constant(u32, 0xaaaaaaabu));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, invPos) ==
+        f.function.binary(ExprOp::Add, x32,
+                          f.function.constant(u32, static_cast<uint32_t>(7u * 0xaaaaaaabu))));
+  const ExprId invNeg = f.function.binary(ExprOp::Mul, aff, f.function.constant(u32, 0x55555555u));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, invNeg) ==
+        f.function.binary(ExprOp::Sub,
+                          f.function.constant(u32, static_cast<uint32_t>(7u * 0x55555555u)), x32));
+
+  // 3. Bit-vector opaque predicates & KnownBits compares
+  const ExprId consec = f.function.binary(
+      ExprOp::And,
+      f.function.binary(ExprOp::Mul, x32,
+                        f.function.binary(ExprOp::Sub, x32, f.function.constant(u32, 1u))),
+      f.function.constant(u32, 1u));
+  CHECK(xdec::passes::simplifyAlgebra(
+            f.function, f.function.binary(ExprOp::CmpEq, consec, f.function.constant(u32, 0u))) ==
+        f.function.boolean(true));
+
+  const ExprId sqAnd2 = f.function.binary(
+      ExprOp::And, f.function.binary(ExprOp::Mul, x32, x32), f.function.constant(u32, 2u));
+  CHECK(xdec::passes::simplifyAlgebra(
+            f.function, f.function.binary(ExprOp::CmpEq, sqAnd2, f.function.constant(u32, 0u))) ==
+        f.function.boolean(true));
+
+  const ExprId shl2 = f.function.binary(ExprOp::Shl, x32, f.function.constant(u32, 2u));
+  CHECK(xdec::passes::simplifyAlgebra(
+            f.function, f.function.binary(ExprOp::CmpEq, shl2, f.function.constant(u32, 3u))) ==
+        f.function.boolean(false));
+
+  const ExprId lowNib = f.function.binary(ExprOp::And, x32, f.function.constant(u32, 0xfu));
+  CHECK(xdec::passes::simplifyAlgebra(
+            f.function, f.function.binary(ExprOp::CmpLtU, lowNib, f.function.constant(u32, 0x10u))) ==
+        f.function.boolean(true));
+
+  const ExprId orBit4 = f.function.binary(ExprOp::Or, x32, f.function.constant(u32, 0x10u));
+  CHECK(xdec::passes::simplifyAlgebra(
+            f.function, f.function.binary(ExprOp::CmpLtU, orBit4, f.function.constant(u32, 0x10u))) ==
+        f.function.boolean(false));
+
+  // 4. Shifted linear MBA with complementary constants:
+  //    ((x & 0xbf) << 1) + ((x ^ 0xbf) * 3) + ((x << 1) ^ 0xfffffe80) + 2 -> x + 0xbf
+  const ExprId cBf = f.function.constant(u32, 0xbfu);
+  const ExprId t1 = f.function.binary(
+      ExprOp::Shl, f.function.binary(ExprOp::And, x32, cBf), f.function.constant(u32, 1u));
+  const ExprId t2 = f.function.binary(
+      ExprOp::Mul, f.function.binary(ExprOp::Xor, x32, cBf), f.function.constant(u32, 3u));
+  const ExprId t3 = f.function.binary(
+      ExprOp::Xor, f.function.binary(ExprOp::Shl, x32, f.function.constant(u32, 1u)),
+      f.function.constant(u32, 0xfffffe80u));
+  const ExprId mbaShift = f.function.binary(
+      ExprOp::Add,
+      f.function.binary(ExprOp::Add, f.function.binary(ExprOp::Add, t1, t2), t3),
+      f.function.constant(u32, 2u));
+  CHECK(xdec::passes::simplifyAlgebra(f.function, mbaShift) ==
+        f.function.binary(ExprOp::Add, x32, cBf));
+}
+
 }  // namespace

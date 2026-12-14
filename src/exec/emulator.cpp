@@ -139,7 +139,8 @@ class XdecBoundaryHandler final : public IExternalHandler {
               symName == "pthread_once" ||
               symName == "__cxa_guard_release" ||
               symName == "__cxa_guard_abort" ||
-              symName == "__cxa_atexit") {
+              symName == "__cxa_atexit" ||
+              symName == "mprotect") {
             setX0(0);
             return resp;
           }
@@ -251,6 +252,81 @@ class XdecBoundaryHandler final : public IExternalHandler {
           if (symName == "free" || symName == "_ZdlPv" || symName == "_ZdaPv") {
             setX0(0);
             return resp;
+          }
+          if (symName == "bzero") {
+            auto rDst = state.read("x0");
+            auto rLen = state.read("x1");
+            if (rDst && rLen && rLen->lo <= 0x100000ULL) {
+              std::vector<std::byte> zeros(static_cast<std::size_t>(rLen->lo),
+                                           std::byte{0});
+              resp.memory.push_back(MemoryPatch::write(rDst->lo, std::move(zeros)));
+              setX0(0);
+              return resp;
+            }
+          }
+          if (symName == "memcmp") {
+            auto rA = state.read("x0");
+            auto rB = state.read("x1");
+            auto rLen = state.read("x2");
+            if (rA && rB && rLen && rLen->lo <= 0x100000ULL) {
+              std::vector<std::byte> a(static_cast<std::size_t>(rLen->lo));
+              std::vector<std::byte> b(static_cast<std::size_t>(rLen->lo));
+              if (memory.readBytes(rA->lo, a) && memory.readBytes(rB->lo, b)) {
+                int cmp = 0;
+                for (std::size_t k = 0; k < a.size(); ++k) {
+                  const int da = static_cast<int>(std::to_integer<uint8_t>(a[k]));
+                  const int db = static_cast<int>(std::to_integer<uint8_t>(b[k]));
+                  if (da != db) {
+                    cmp = da - db;
+                    break;
+                  }
+                }
+                setX0(static_cast<uint64_t>(static_cast<int64_t>(cmp)));
+                return resp;
+              }
+            }
+          }
+          if (symName == "strcmp") {
+            auto rA = state.read("x0");
+            auto rB = state.read("x1");
+            if (rA && rB) {
+              int cmp = 0;
+              for (uint64_t k = 0; k < 0x10000ULL; ++k) {
+                std::byte ca{}, cb{};
+                if (!memory.readBytes(rA->lo + k, std::span<std::byte>{&ca, 1}) ||
+                    !memory.readBytes(rB->lo + k, std::span<std::byte>{&cb, 1})) {
+                  break;
+                }
+                const int da = static_cast<int>(std::to_integer<uint8_t>(ca));
+                const int db = static_cast<int>(std::to_integer<uint8_t>(cb));
+                if (da != db || da == 0) {
+                  cmp = da - db;
+                  break;
+                }
+              }
+              setX0(static_cast<uint64_t>(static_cast<int64_t>(cmp)));
+              return resp;
+            }
+          }
+          if (symName == "strncpy") {
+            auto rDst = state.read("x0");
+            auto rSrc = state.read("x1");
+            auto rLen = state.read("x2");
+            if (rDst && rSrc && rLen && rLen->lo <= 0x100000ULL) {
+              std::vector<std::byte> buf(static_cast<std::size_t>(rLen->lo),
+                                         std::byte{0});
+              for (std::size_t k = 0; k < buf.size(); ++k) {
+                std::byte ch{};
+                if (!memory.readBytes(rSrc->lo + k, std::span<std::byte>{&ch, 1})) {
+                  break;
+                }
+                buf[k] = ch;
+                if (ch == std::byte{0}) break;
+              }
+              resp.memory.push_back(MemoryPatch::write(rDst->lo, std::move(buf)));
+              setX0(rDst->lo);
+              return resp;
+            }
           }
         }
       }

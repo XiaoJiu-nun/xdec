@@ -175,6 +175,7 @@ class Discovery {
       tailCalls_.erase(start);
 
       uint64_t at = start;
+      std::size_t blockInsns = 0;
       while (true) {
         // Ran into a leader discovered by an earlier scan: this block ends
         // just short of it, with a fall-through edge spelled out in phase two.
@@ -182,6 +183,11 @@ class Discovery {
           break;
         }
         if (fence_.active() && at >= fence_.end) {
+          external_.insert(at);
+          break;
+        }
+        if (fence_.maxInsnsPerBlock > 0 &&
+            blockInsns >= fence_.maxInsnsPerBlock) {
           external_.insert(at);
           break;
         }
@@ -198,6 +204,7 @@ class Discovery {
             engine_.decode(std::span<const std::byte>{storage}.first(width_), at);
         const InsnFlow flow = engine_.probe(insn);
         at += width_;
+        ++blockInsns;
         if (flow.calls && flow.callTargetKnown &&
             analysis::isNoreturnCallTarget(flow.callTarget, reader_, facts_)) {
           // A call that is known to never return ends the block right here:
@@ -238,9 +245,12 @@ class Discovery {
           if (target == 0) {
             continue;
           }
-          // Only mapped targets inside the active fence become real blocks;
-          // the rest get a stub so the branch still resolves to a BlockId.
-          if (!fence_.contains(target) || !readable(target)) {
+          // Only mapped targets inside the active fence (and within any block
+          // budget) become real blocks; the rest get a stub so the branch still
+          // resolves to a BlockId.
+          if (!fence_.contains(target) || !readable(target) ||
+              (fence_.maxBlocks > 0 && !leaders_.contains(target) &&
+               leaders_.size() >= fence_.maxBlocks)) {
             external_.insert(target);
             continue;
           }

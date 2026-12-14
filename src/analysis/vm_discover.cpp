@@ -105,6 +105,7 @@ namespace {
   }
   std::size_t symHits = 0;
   std::size_t prologueHits = 0;
+  std::size_t shortRetHits = 0;
   const std::size_t sample = std::min<std::size_t>(targets.size(), 16);
   for (std::size_t i = 0; i < sample; ++i) {
     if (const auto* s = image.symbolAt(targets[i]);
@@ -112,17 +113,47 @@ namespace {
       ++symHits;
     }
     if (image.arch() == Arch::AArch64) {
-      if (auto code = image.codeView(targets[i], 8)) {
-        uint32_t w = 0, wNext = 0;
-        std::memcpy(&w, code->data(), 4);
-        std::memcpy(&wNext, code->data() + 4, 4);
-        if (isAarch64PrologueWord(w, wNext)) {
+      if (auto code = image.codeView(targets[i], 24)) {
+        uint32_t w0 = 0, w1 = 0;
+        std::memcpy(&w0, code->data(), 4);
+        std::memcpy(&w1, code->data() + 4, 4);
+        // Skip optional `bti c` (0xd503245f) or `pacibsp` (0xd503237f) prefix.
+        std::size_t startOff = 0;
+        if (w0 == 0xd503245fU || w0 == 0xd503237fU) {
+          startOff = 4;
+          w0 = w1;
+          std::memcpy(&w1, code->data() + 8, 4);
+        }
+        if (isAarch64PrologueWord(w0, w1)) {
           ++prologueHits;
+        } else {
+          // Detect short leaf virtual methods / getters / destructors (e.g.
+          // `ret`, `mov w0, #0; ret`, `adrp; add; str; ret`) common in C++
+          // vtables, which never appear at this density in intra-function VM
+          // handler tables.
+          for (std::size_t off = startOff; off + 4 <= code->size(); off += 4) {
+            uint32_t wi = 0;
+            std::memcpy(&wi, code->data() + off, 4);
+            if (wi == 0xd65f03c0U /* ret */ || wi == 0xd65f0fffU /* retaa */ ||
+                wi == 0xd65f0bffU /* retab */) {
+              ++shortRetHits;
+              break;
+            }
+          }
+        }
+      } else if (auto code8 = image.codeView(targets[i], 8)) {
+        uint32_t w0 = 0, w1 = 0;
+        std::memcpy(&w0, code8->data(), 4);
+        std::memcpy(&w1, code8->data() + 4, 4);
+        if (isAarch64PrologueWord(w0, w1)) {
+          ++prologueHits;
+        } else if (w0 == 0xd65f03c0U || w1 == 0xd65f03c0U) {
+          ++shortRetHits;
         }
       }
     }
   }
-  return symHits == 0 && prologueHits * 4 < sample;
+  return symHits == 0 && (prologueHits + shortRetHits) * 3 < sample;
 }
 
 [[nodiscard]] bool isExecCodeTarget(const binary::BinaryImage& image,
@@ -411,6 +442,124 @@ VmDiscoveryResult discoverVmCandidates(const binary::BinaryImage& image,
           // AArch64 `br xN`: bits [31:10]=0b1101011000011111000000, [4:0]=0
           if ((w & 0xfffffc1fU) == 0xd61f0000U) {
             ++brCount;
+            // Detect Clang/LLVM AArch64 compact switch tables:
+            //   adr/adrp+add xTable, #tableVa
+            //   ldrh/ldrb    wOff, [xTable, xIdx, lsl #1/#0]
+            //   adr/adrp+add xAnchor, #anchorVa
+            //   add          xTarget, xAnchor, xOff, lsl #2
+            //   br           xTarget
+            const uint32_t targetReg = (w >> 5) & 0x1fU;
+            const uint64_t brVa = sec.va + p;
+            const uint64_t lookStart = p >= 64 ? p - 64 : 0;
+            std::optional<uint32_t> anchorReg, offReg, tableReg;
+            uint32_t entryBits = 0, stride = 0, offsetShift = 0;
+            std::optional<uint64_t> anchorVa, tableVa, cmpBound;
+            auto decodeAdr = [](uint32_t insn, uint64_t pc) -> uint64_t {
+              const uint32_t immlo = (insn >> 29) & 0x3U;
+              const uint32_t immhi = (insn >> 5) & 0x7ffffU;
+              int64_t imm = static_cast<int64_t>((immhi << 2) | immlo);
+              if (imm & (1LL << 20)) imm -= (1LL << 21);
+              if ((insn & 0x80000000U) != 0) {
+                return static_cast<uint64_t>(static_cast<int64_t>(pc & ~0xfffULL) + (imm << 12));
+              }
+              return static_cast<uint64_t>(static_cast<int64_t>(pc) + imm);
+            };
+            // Track adrp+add pairs for registers in the window.
+            std::array<std::optional<uint64_t>, 32> regAddr{};
+            for (uint64_t q = lookStart; q < p; q += 4) {
+              uint32_t wi = 0;
+              std::memcpy(&wi, raw + q, 4);
+              const uint64_t qva = sec.va + q;
+              const uint32_t rd = wi & 0x1fU;
+              if ((wi & 0x1f000000U) == 0x10000000U) {
+                // ADR / ADRP
+                regAddr[rd] = decodeAdr(wi, qva);
+              } else if ((wi & 0xff800000U) == 0x91000000U) {
+                // ADD Xd, Xn, #imm12 (optional lsl #12)
+                const uint32_t rn = (wi >> 5) & 0x1fU;
+                if (regAddr[rn].has_value()) {
+                  uint64_t imm12 = (wi >> 10) & 0xfffU;
+                  if (((wi >> 22) & 1U) != 0) imm12 <<= 12;
+                  regAddr[rd] = *regAddr[rn] + imm12;
+                }
+              } else if ((wi & 0x7f800000U) == 0x71000000U && rd == 31) {
+                // CMP Wn/Xn, #imm12
+                uint64_t imm12 = (wi >> 10) & 0xfffU;
+                if (((wi >> 22) & 1U) != 0) imm12 <<= 12;
+                if (imm12 >= options.minTableEntries - 1 && imm12 <= options.maxTableEntries) {
+                  cmpBound = imm12 + 1;
+                }
+              } else if ((wi & 0xffe0fc00U) == 0x78607800U) {
+                // LDRH Wt, [Xn, Xm, lsl #1]
+                offReg = rd;
+                tableReg = (wi >> 5) & 0x1fU;
+                entryBits = 16;
+                stride = 2;
+                if (regAddr[*tableReg].has_value()) tableVa = *regAddr[*tableReg];
+              } else if ((wi & 0xffe0fc00U) == 0x38606800U) {
+                // LDRB Wt, [Xn, Xm]
+                offReg = rd;
+                tableReg = (wi >> 5) & 0x1fU;
+                entryBits = 8;
+                stride = 1;
+                if (regAddr[*tableReg].has_value()) tableVa = *regAddr[*tableReg];
+              } else if ((wi & 0xff200000U) == 0x8b000000U && rd == targetReg) {
+                // ADD Xtarget, Xn, Xm, lsl #sh
+                const uint32_t rn = (wi >> 5) & 0x1fU;
+                const uint32_t rm = (wi >> 16) & 0x1fU;
+                const uint32_t sh = (wi >> 10) & 0x3fU;
+                if (offReg.has_value() && rm == *offReg && sh <= 4) {
+                  anchorReg = rn;
+                  offsetShift = sh;
+                  if (regAddr[rn].has_value()) anchorVa = *regAddr[rn];
+                }
+              }
+            }
+            if (tableVa.has_value() && anchorVa.has_value() && entryBits != 0 &&
+                stride != 0 && image.isMapped(*tableVa)) {
+              VmTableCandidate probe;
+              probe.tableVa = *tableVa;
+              probe.stride = stride;
+              probe.entryBits = entryBits;
+              probe.relative = true;
+              probe.anchor = *anchorVa;
+              probe.signedOffsets = false;
+              probe.offsetShift = offsetShift;
+              probe.suggestedDispatcherVa = findEnclosingEntry(image, brVa);
+              const uint64_t limit = cmpBound.has_value()
+                                         ? *cmpBound
+                                         : std::min<uint64_t>(options.maxTableEntries, 512ULL);
+              const std::vector<uint64_t> runTargets =
+                  decodeVmTableTargets(image, probe, limit);
+              if (runTargets.size() >= options.minTableEntries) {
+                VmTableCandidate cand =
+                    finalizeTableCandidate(image, std::move(probe), runTargets, 30);
+                if (cand.uniqueTargets >= 4) {
+                  const bool dup = std::any_of(
+                      result.tables.begin(), result.tables.end(),
+                      [&](const VmTableCandidate& t) {
+                        return t.tableVa == cand.tableVa && t.stride == cand.stride;
+                      });
+                  if (!dup) {
+                    if (cand.looksIntraFunction && cand.suggestedDispatcherVa != 0 &&
+                        seenDispatchers.insert(cand.suggestedDispatcherVa).second) {
+                      VmDispatcherCandidate dc;
+                      dc.va = cand.suggestedDispatcherVa;
+                      dc.windowEnd = cand.maxTarget;
+                      if (const auto* s = image.symbolAt(dc.va)) {
+                        dc.symbolName = s->name;
+                      }
+                      dc.associatedTableVa = cand.tableVa;
+                      dc.associatedTableCount = cand.count;
+                      const uint32_t bonus = cand.uniqueTargets >= 32 ? 400U : 200U;
+                      dc.score = cand.score * 2U + bonus;
+                      result.dispatchers.push_back(std::move(dc));
+                    }
+                    result.tables.push_back(std::move(cand));
+                  }
+                }
+              }
+            }
           }
         }
         if (brCount >= 64) {
@@ -453,6 +602,11 @@ VmDiscoveryResult discoverVmCandidates(const binary::BinaryImage& image,
     }
   }
 
+  std::sort(result.tables.begin(), result.tables.end(),
+            [](const VmTableCandidate& a, const VmTableCandidate& b) {
+              if (a.score != b.score) return a.score > b.score;
+              return a.count > b.count;
+            });
   std::sort(result.dispatchers.begin(), result.dispatchers.end(),
             [](const VmDispatcherCandidate& a, const VmDispatcherCandidate& b) {
               return a.score > b.score;

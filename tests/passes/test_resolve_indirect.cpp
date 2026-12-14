@@ -414,3 +414,84 @@ TEST_CASE("uniquely-constrained keyed 2-level biased pointer table resolves with
   CHECK(std::find(targets.begin(), targets.end(), t0) != targets.end());
   CHECK(std::find(targets.begin(), targets.end(), t1) != targets.end());
 }
+
+TEST_CASE("ResolveIndirect matches stack-reloaded switch index guard across predecessor edge",
+          "[passes][resolve-indirect]") {
+  Function function(Arch::AArch64, xdec::test::arm64Registers(), 0x1000);
+  const BlockId entry = function.createBlock(0x1000);
+  const BlockId dispatch = function.createBlock(0x1020);
+  const BlockId fail = function.createBlock(0x1040);
+  const BlockId t0 = function.createBlock(0x2000);
+  const BlockId t1 = function.createBlock(0x2010);
+  const BlockId t2 = function.createBlock(0x2020);
+  function.setEntryBlock(entry);
+  function.appendReturn(fail, 0x1040);
+  function.appendReturn(t0, 0x2000);
+  function.appendReturn(t1, 0x2010);
+  function.appendReturn(t2, 0x2020);
+
+  const ExprId sp = function.entryReg(function.registers().find("sp"));
+  const ExprId slot = function.binary(ExprOp::Sub, sp, function.constant(Type::integer(64), 0x20));
+
+  // Entry loads index from `slot`, guards `(trunc(idx) & 0xff) <=u 2`.
+  const ExprId idx1 =
+      function.valueRef(function.appendLoad(entry, 0x1000, Type::integer(64), slot));
+  const ExprId idx1Narrow = function.binary(
+      ExprOp::And, function.cast(ExprOp::Trunc, Type::integer(32), idx1),
+      function.constant(Type::integer(32), 0xff));
+  const ExprId guard = function.binary(
+      ExprOp::CmpLeU, idx1Narrow, function.constant(Type::integer(32), 2));
+  function.appendCondBranch(entry, 0x1004, guard, dispatch, fail);
+
+  // Dispatch reloads the exact same stack slot (no intervening store/call),
+  // masks in 64-bit, and dispatches via a u16 shifted relative table.
+  const ExprId idx2 =
+      function.valueRef(function.appendLoad(dispatch, 0x1020, Type::integer(64), slot));
+  const ExprId idx2Masked =
+      function.binary(ExprOp::And, idx2, function.constant(Type::integer(64), 0xff));
+  const ExprId tblAddr = function.binary(
+      ExprOp::Add, function.constant(Type::integer(64), 0x8000),
+      function.binary(ExprOp::Shl, idx2Masked, function.constant(Type::integer(64), 1)));
+  const ExprId off16 =
+      function.valueRef(function.appendLoad(dispatch, 0x1024, Type::integer(16), tblAddr));
+  const ExprId target = function.binary(
+      ExprOp::Add, function.constant(Type::integer(64), 0x2000),
+      function.binary(ExprOp::Shl, function.cast(ExprOp::ZExt, Type::integer(64), off16),
+                      function.constant(Type::integer(64), 2)));
+  function.appendIndirectBranch(dispatch, 0x1028, target);
+  function.rebuildEdges();
+  function.setMaturity(Maturity::Ssa);
+
+  // u16 relative offsets (shifted left by 2) from anchor 0x2000:
+  //   slot 0: 0 -> 0x2000, slot 1: 4 -> 0x2010, slot 2: 8 -> 0x2020
+  std::unordered_map<uint64_t, uint8_t> mem;
+  auto put16 = [&](uint64_t va, uint16_t v) {
+    mem[va] = static_cast<uint8_t>(v & 0xff);
+    mem[va + 1] = static_cast<uint8_t>((v >> 8) & 0xff);
+  };
+  put16(0x8000, 0);
+  put16(0x8002, 4);
+  put16(0x8004, 8);
+  for (uint64_t codeVa : {0x2000ULL, 0x2010ULL, 0x2020ULL}) {
+    for (uint64_t b = 0; b < 4; ++b) {
+      mem[codeVa + b] = 0;
+    }
+  }
+  auto reader = [&](uint64_t va, std::span<std::byte> out) -> xdec::Result<void> {
+    for (std::size_t i = 0; i < out.size(); ++i) {
+      const auto it = mem.find(va + i);
+      if (it == mem.end()) {
+        return xdec::err(xdec::DiagCode::UnmappedAddress, "unmapped");
+      }
+      out[i] = static_cast<std::byte>(it->second);
+    }
+    return {};
+  };
+
+  REQUIRE(run(function, /*seal=*/false, reader));
+  const auto targets = function.targets(terminatorOf(function, dispatch));
+  REQUIRE(targets.size() == 3);
+  CHECK(std::find(targets.begin(), targets.end(), t0) != targets.end());
+  CHECK(std::find(targets.begin(), targets.end(), t1) != targets.end());
+  CHECK(std::find(targets.begin(), targets.end(), t2) != targets.end());
+}

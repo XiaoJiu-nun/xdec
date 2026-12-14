@@ -288,7 +288,9 @@ Result<VmEmuProbeResult> probeVmHandlerEmulated(
       ((kRegSlots * slotScale) + 0xfffULL) & ~0xfffULL;
   const uint64_t kVpcBufBase = kRegFileBase + kRegFileSize + 0x10000ULL;
   constexpr uint64_t kVpcBufSize = 0x2000ULL;
-  const uint64_t kAuxBufBase = kVpcBufBase + kVpcBufSize + 0x10000ULL;
+  const uint64_t kDirectTableBase = kVpcBufBase + kVpcBufSize + 0x10000ULL;
+  constexpr uint64_t kDirectTableSize = 0x2000ULL;
+  const uint64_t kAuxBufBase = kDirectTableBase + kDirectTableSize + 0x10000ULL;
   constexpr uint64_t kAuxBufStride = 0x1000ULL;
   const std::size_t auxCount =
       std::min<std::size_t>(spec.extraCtxPointerOffsets.size(), 128);
@@ -319,6 +321,8 @@ Result<VmEmuProbeResult> probeVmHandlerEmulated(
   XDEC_TRY_VOID(ensureMapped(kRegFileBase, kRegFileSize,
                              MemoryPermission::Read | MemoryPermission::Write));
   XDEC_TRY_VOID(ensureMapped(kVpcBufBase, kVpcBufSize,
+                             MemoryPermission::Read | MemoryPermission::Write));
+  XDEC_TRY_VOID(ensureMapped(kDirectTableBase, kDirectTableSize,
                              MemoryPermission::Read | MemoryPermission::Write));
   for (std::size_t i = 0; i < auxCount; ++i) {
     XDEC_TRY_VOID(ensureMapped(
@@ -448,6 +452,45 @@ Result<VmEmuProbeResult> probeVmHandlerEmulated(
             XDEC_TRY_VOID(emu->writeMem(
                 static_cast<uint64_t>(static_cast<int64_t>(kCtxBase) + *spec.vpcOffset),
                 vpcPtr));
+          }
+
+          // Direct-threaded bytecode mode: seed vPC register, polymorphic
+          // operand byte offsets in the bytecode buffer, and a sentinel
+          // handler dispatch table so tail `br handler` terminates cleanly.
+          if (!spec.directVpcRegName.empty()) {
+            const uint64_t bcBase = kVpcBufBase + 0x100;
+            XDEC_TRY_VOID(emu->writeReg(spec.directVpcRegName, bcBase));
+            auto writeBcField = [&](std::optional<int64_t> offOpt, uint64_t val,
+                                    uint32_t widthBytes) -> Result<void> {
+              if (!offOpt.has_value() || *offOpt < 0 ||
+                  static_cast<uint64_t>(*offOpt) + widthBytes > 0x400) {
+                return ok();
+              }
+              std::byte raw[8];
+              encodeU64LE(val, raw);
+              return emu->writeMem(bcBase + static_cast<uint64_t>(*offOpt),
+                                   std::span<const std::byte>{raw, widthBytes});
+            };
+            const uint32_t idxW =
+                (spec.directRegIdxBytes >= 1 && spec.directRegIdxBytes <= 8)
+                    ? spec.directRegIdxBytes
+                    : 1U;
+            const uint32_t immW =
+                (spec.directImmBytes >= 1 && spec.directImmBytes <= 8)
+                    ? spec.directImmBytes
+                    : 8U;
+            XDEC_TRY_VOID(writeBcField(spec.directDstIdxOff, layout.dstSlot, idxW));
+            XDEC_TRY_VOID(writeBcField(spec.directSrc1IdxOff, layout.srcASlot, idxW));
+            XDEC_TRY_VOID(writeBcField(spec.directSrc2IdxOff, layout.srcBSlot, idxW));
+            XDEC_TRY_VOID(writeBcField(spec.directImmOff, vecB, immW));
+            if (!spec.directTableRegName.empty()) {
+              std::byte sentinelBytes[8];
+              encodeU64LE(kReturnSentinel, sentinelBytes);
+              for (uint64_t s = 0; s < 16; ++s) {
+                XDEC_TRY_VOID(emu->writeMem(kDirectTableBase + s * 8, sentinelBytes));
+              }
+              XDEC_TRY_VOID(emu->writeReg(spec.directTableRegName, kDirectTableBase));
+            }
           }
 
           auto writeTaggedSlot = [&](uint64_t baseAddr, uint64_t slotIdx,

@@ -448,7 +448,8 @@ class UnicornEmulator final : public IEmulator {
                            sym == "pthread_once" ||
                            sym == "__cxa_guard_release" ||
                            sym == "__cxa_guard_abort" ||
-                           sym == "__cxa_atexit") {
+                           sym == "__cxa_atexit" ||
+                           sym == "mprotect") {
                   retVal = 0;
                   handled = true;
                 } else if (sym == "__cxa_guard_acquire") {
@@ -553,6 +554,79 @@ class UnicornEmulator final : public IEmulator {
                 } else if (sym == "free" || sym == "_ZdlPv" || sym == "_ZdaPv") {
                   retVal = 0;
                   handled = true;
+                } else if (sym == "bzero") {
+                  uint64_t dst = 0, len = 0;
+                  uc_reg_read(uc, UC_ARM64_REG_X0, &dst);
+                  uc_reg_read(uc, UC_ARM64_REG_X1, &len);
+                  if (len <= 0x100000ULL) {
+                    std::vector<uint8_t> zeros(static_cast<std::size_t>(len), 0);
+                    if (len == 0 ||
+                        uc_mem_write(uc, dst, zeros.data(), zeros.size()) == UC_ERR_OK) {
+                      if (len > 0) st->self->rawDirty_.push_back({dst, len});
+                      retVal = 0;
+                      handled = true;
+                    }
+                  }
+                } else if (sym == "memcmp") {
+                  uint64_t pa = 0, pb = 0, len = 0;
+                  uc_reg_read(uc, UC_ARM64_REG_X0, &pa);
+                  uc_reg_read(uc, UC_ARM64_REG_X1, &pb);
+                  uc_reg_read(uc, UC_ARM64_REG_X2, &len);
+                  if (len <= 0x100000ULL) {
+                    std::vector<uint8_t> a(static_cast<std::size_t>(len));
+                    std::vector<uint8_t> b(static_cast<std::size_t>(len));
+                    if (len == 0 ||
+                        (uc_mem_read(uc, pa, a.data(), a.size()) == UC_ERR_OK &&
+                         uc_mem_read(uc, pb, b.data(), b.size()) == UC_ERR_OK)) {
+                      int cmp = 0;
+                      for (std::size_t k = 0; k < a.size(); ++k) {
+                        if (a[k] != b[k]) {
+                          cmp = static_cast<int>(a[k]) - static_cast<int>(b[k]);
+                          break;
+                        }
+                      }
+                      retVal = static_cast<uint64_t>(static_cast<int64_t>(cmp));
+                      handled = true;
+                    }
+                  }
+                } else if (sym == "strcmp") {
+                  uint64_t pa = 0, pb = 0;
+                  uc_reg_read(uc, UC_ARM64_REG_X0, &pa);
+                  uc_reg_read(uc, UC_ARM64_REG_X1, &pb);
+                  int cmp = 0;
+                  for (uint64_t k = 0; k < 0x10000ULL; ++k) {
+                    uint8_t ca = 0, cb = 0;
+                    if (uc_mem_read(uc, pa + k, &ca, 1) != UC_ERR_OK ||
+                        uc_mem_read(uc, pb + k, &cb, 1) != UC_ERR_OK) {
+                      break;
+                    }
+                    if (ca != cb || ca == 0) {
+                      cmp = static_cast<int>(ca) - static_cast<int>(cb);
+                      break;
+                    }
+                  }
+                  retVal = static_cast<uint64_t>(static_cast<int64_t>(cmp));
+                  handled = true;
+                } else if (sym == "strncpy") {
+                  uint64_t dst = 0, src = 0, len = 0;
+                  uc_reg_read(uc, UC_ARM64_REG_X0, &dst);
+                  uc_reg_read(uc, UC_ARM64_REG_X1, &src);
+                  uc_reg_read(uc, UC_ARM64_REG_X2, &len);
+                  if (len <= 0x100000ULL) {
+                    std::vector<uint8_t> buf(static_cast<std::size_t>(len), 0);
+                    for (std::size_t k = 0; k < buf.size(); ++k) {
+                      uint8_t ch = 0;
+                      if (uc_mem_read(uc, src + k, &ch, 1) != UC_ERR_OK) break;
+                      buf[k] = ch;
+                      if (ch == 0) break;
+                    }
+                    if (len == 0 ||
+                        uc_mem_write(uc, dst, buf.data(), buf.size()) == UC_ERR_OK) {
+                      if (len > 0) st->self->rawDirty_.push_back({dst, len});
+                      retVal = dst;
+                      handled = true;
+                    }
+                  }
                 }
                 if (handled) {
                   uc_reg_write(uc, UC_ARM64_REG_X0, &retVal);
@@ -610,6 +684,9 @@ class UnicornEmulator final : public IEmulator {
 
     if (state.stop != EmulatorStop::Returned) {
       out.stop = state.stop;
+    } else if (errCode == UC_ERR_FETCH_UNMAPPED &&
+               config.stopAddresses.contains(out.pc)) {
+      out.stop = EmulatorStop::StopAddress;
     } else if (errCode != UC_ERR_OK) {
       out.stop = EmulatorStop::Fault;
       out.detail = uc_strerror(errCode);

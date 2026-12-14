@@ -67,6 +67,15 @@ struct LiftCoverage {
 struct LiftRange {
   uint64_t start = 0;
   uint64_t end = 0;
+  /// Optional hard cap on discovered basic blocks (0 = unlimited). When hit,
+  /// additional direct branch targets become external boundary stubs so lifting
+  /// terminates cleanly in bounded time.
+  std::size_t maxBlocks = 0;
+  /// Optional hard cap on instructions decoded in a single basic block
+  /// (0 = unlimited). When hit, the block stops cleanly with a fall-through
+  /// boundary stub so corrupted pointers or huge linear runs cannot blow up
+  /// lifting memory.
+  std::size_t maxInsnsPerBlock = 0;
 
   [[nodiscard]] bool active() const noexcept { return end > start; }
   [[nodiscard]] bool contains(uint64_t va) const noexcept {

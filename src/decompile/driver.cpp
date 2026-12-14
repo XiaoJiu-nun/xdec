@@ -764,10 +764,12 @@ Result<DriverResult> decompileImpl(const spec::SpecEngine& engine, const ByteRea
       };
       liftCoverage = &dynamicCoverage;
     }
-    const spec::LiftRange liftFence =
+    spec::LiftRange liftFence =
         (options.fence.active() && options.fence.enforce)
             ? spec::LiftRange{options.fence.start, options.fence.end}
             : spec::LiftRange{};
+    liftFence.maxBlocks = options.maxBlocks;
+    liftFence.maxInsnsPerBlock = options.maxInsnsPerBlock;
     auto lifted =
         spec::liftFunction(engine, reader, entry, options.memory, liftCoverage, liftFence,
                            options.isTailCall);

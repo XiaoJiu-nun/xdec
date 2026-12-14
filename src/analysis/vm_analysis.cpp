@@ -1923,6 +1923,36 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
       const bool l1AuxIndexed =
           st.dst.isIndexed && !l1Valid && l1.isLoad && l1.slotInfo.isIndexed;
 
+      auto extractBcIdxOff = [&](il::ExprId idxExpr) -> std::optional<int64_t> {
+        if (!idxExpr.valid()) return std::nullopt;
+        const DerefLoad idxLd = inspectLoadedExpr(fn, unwrapCastsAndMasks(fn, idxExpr, true), fwd);
+        if (idxLd.isLoad && !idxLd.slotInfo.isIndexed &&
+            idxLd.slotInfo.fixedSlot.has_value() &&
+            !idxLd.slotInfo.fixedSlot->base.isHostSp &&
+            idxLd.slotInfo.fixedSlot->base.kind == CanonicalBaseKind::EntryReg &&
+            idxLd.slotInfo.fixedSlot->offset >= 0 &&
+            idxLd.slotInfo.fixedSlot->offset <= 32) {
+          return idxLd.slotInfo.fixedSlot->offset;
+        }
+        return std::nullopt;
+      };
+      auto attachDirectStepBytes = [&](VmHandlerMatch& m) {
+        for (const AnalyzedStore& s2 : realStores) {
+          if (!s2.dst.valid || s2.dst.isIndexed || !s2.resolvedVal.valid()) continue;
+          const il::Expr& se = fn.expr(s2.resolvedVal);
+          if (se.op == il::ExprOp::Add && se.operandCount == 2 &&
+              fn.expr(se.operands[0]).op == il::ExprOp::EntryReg) {
+            uint64_t step = 0;
+            if (fn.asConstant(se.operands[1], step) &&
+                (step == 8 || step == 12 || step == 16 || step == 24 ||
+                 step == 32 || step == 48 || step == 64)) {
+              m.bindings.offsets["insn_bytes"] = static_cast<int64_t>(step);
+              return;
+            }
+          }
+        }
+      };
+
       if ((l0Valid && (l1Valid || l1AuxIndexed)) ||
           (l1Valid && l0AuxIndexed)) {
         VmHandlerMatch m;
@@ -1939,6 +1969,20 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
           m.bindings.offsets["dst_off"] = st.dst.slot.offset;
         } else {
           m.bindings.offsets["scale"] = st.dst.slot.scale;
+          if (auto off = extractBcIdxOff(st.dst.slot.index)) {
+            m.bindings.offsets["dst_idx_off"] = *off;
+          }
+          if (l0.slotInfo.isIndexed) {
+            if (auto off = extractBcIdxOff(l0.slotInfo.slot.index)) {
+              m.bindings.offsets["src1_idx_off"] = *off;
+            }
+          }
+          if (l1.slotInfo.isIndexed) {
+            if (auto off = extractBcIdxOff(l1.slotInfo.slot.index)) {
+              m.bindings.offsets["src2_idx_off"] = *off;
+            }
+          }
+          attachDirectStepBytes(m);
         }
         const bool usedAux = l0AuxIndexed || l1AuxIndexed;
         m.note = dstTag + (usedAux ? "+constpool" : "") + (fwd.empty() ? "" : "+fwd");
@@ -1958,6 +2002,7 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
       const bool l1BcImm = !l1Valid && isBytecodeStreamImm(l1);
       if ((l0Valid && l1BcImm) || (l1Valid && l0BcImm)) {
         const DerefLoad& bcLoad = l1BcImm ? l1 : l0;
+        const DerefLoad& regLoad = l1BcImm ? l0 : l1;
         VmHandlerMatch m;
         m.aluOp = ve.op;
         const bool isCmp = isCompareOp(ve.op);
@@ -1970,6 +2015,15 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
         }
         m.bindings.offsets["scale"] = st.dst.slot.scale;
         m.bindings.offsets["imm_off"] = bcLoad.slotInfo.fixedSlot->offset;
+        if (auto off = extractBcIdxOff(st.dst.slot.index)) {
+          m.bindings.offsets["dst_idx_off"] = *off;
+        }
+        if (regLoad.slotInfo.isIndexed) {
+          if (auto off = extractBcIdxOff(regLoad.slotInfo.slot.index)) {
+            m.bindings.offsets["src1_idx_off"] = *off;
+          }
+        }
+        attachDirectStepBytes(m);
         m.note = dstTag + "+bcimm" + (fwd.empty() ? "" : "+fwd");
         consider(std::move(m), scoreRegOp(89, isCmp));
         continue;

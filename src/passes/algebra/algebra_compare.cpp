@@ -1,5 +1,6 @@
 #include "algebra_compare.h"
 
+#include "xdec/analysis/known_bits.h"
 #include "xdec/analysis/predicate.h"
 #include "xdec/support/bits.h"
 
@@ -36,6 +37,168 @@ namespace {
   return false;
 }
 
+/// Checks whether `mulExpr` is the product of two consecutive integers
+/// `x * (x - 1)` or `x * (x + 1)` (modulo 2^w), whose LSB is always 0.
+[[nodiscard]] bool isConsecutiveProduct(const il::Function& function, il::ExprId id) {
+  const il::Expr& e = function.expr(id);
+  if (e.op != il::ExprOp::Mul || e.operandCount != 2) {
+    return false;
+  }
+  const unsigned bits = e.type.bits();
+  if (bits == 0 || bits > 64) {
+    return false;
+  }
+  const uint64_t mask = bits == 64 ? ~0ULL : lowMask(bits);
+  const uint64_t negOne = mask;
+  auto isOffsetByOne = [&](il::ExprId a, il::ExprId b) -> bool {
+    const il::Expr& be = function.expr(b);
+    uint64_t c = 0;
+    if (be.op == il::ExprOp::Add && be.operandCount == 2) {
+      if (be.operands[0] == a && function.asConstant(be.operands[1], c)) {
+        const uint64_t cm = c & mask;
+        return cm == 1 || cm == negOne;
+      }
+      if (be.operands[1] == a && function.asConstant(be.operands[0], c)) {
+        const uint64_t cm = c & mask;
+        return cm == 1 || cm == negOne;
+      }
+    }
+    if (be.op == il::ExprOp::Sub && be.operandCount == 2 &&
+        be.operands[0] == a && function.asConstant(be.operands[1], c)) {
+      const uint64_t cm = c & mask;
+      return cm == 1 || cm == negOne;
+    }
+    return false;
+  };
+  return isOffsetByOne(e.operands[0], e.operands[1]) ||
+         isOffsetByOne(e.operands[1], e.operands[0]);
+}
+
+/// Checks whether `addExpr` is `(x & 1) + x` (or `x + (x & 1)`), whose LSB is
+/// always 0 because `x_0 + x_0 ≡ 0 (mod 2)`.
+[[nodiscard]] bool isSelfPlusLsb(const il::Function& function, il::ExprId id) {
+  const il::Expr& e = function.expr(id);
+  if (e.op != il::ExprOp::Add || e.operandCount != 2) {
+    return false;
+  }
+  auto matchPair = [&](il::ExprId x, il::ExprId masked) -> bool {
+    const il::Expr& me = function.expr(masked);
+    uint64_t c = 0;
+    if (me.op != il::ExprOp::And || me.operandCount != 2) {
+      return false;
+    }
+    return (me.operands[0] == x && function.asConstant(me.operands[1], c) && c == 1) ||
+           (me.operands[1] == x && function.asConstant(me.operands[0], c) && c == 1);
+  };
+  return matchPair(e.operands[0], e.operands[1]) ||
+         matchPair(e.operands[1], e.operands[0]);
+}
+
+/// Folds provably-constant bit-vector equalities/inequalities commonly used as
+/// opaque predicates: `(x | k) == c` with `(c & k) != k`, `(x & k) == c` with
+/// `(c & ~k) != 0`, `((x * (x ± 1)) & 1) == 0`, `(((x & 1) + x) & 1) == 0`,
+/// and `((x * x) & 2) == 0`.
+[[nodiscard]] il::ExprId foldBitvectorOpaqueCompare(il::Function& function,
+                                                    const il::Expr& expr) {
+  const bool isEqNe = (expr.op == il::ExprOp::CmpEq || expr.op == il::ExprOp::CmpNe);
+  const bool isUnsignedOrd =
+      (expr.op == il::ExprOp::CmpLtU || expr.op == il::ExprOp::CmpLeU);
+  if ((!isEqNe && !isUnsignedOrd) || expr.operandCount != 2) {
+    return {};
+  }
+  for (const int arm : {0, 1}) {
+    uint64_t rawC = 0;
+    if (!function.asConstant(expr.operands[arm ^ 1], rawC)) {
+      continue;
+    }
+    const il::ExprId varId = expr.operands[arm];
+    const il::Expr lhs = function.expr(varId);
+    if (!lhs.type.isScalarInteger() || lhs.type.bits() == 0 || lhs.type.bits() > 64) {
+      continue;
+    }
+    const uint64_t wMask = lhs.type.bits() == 64 ? ~0ULL : lowMask(lhs.type.bits());
+    const uint64_t c = rawC & wMask;
+
+    if (isUnsignedOrd) {
+      const analysis::KnownBits kb = analysis::computeKnownBits(function, varId, 8);
+      const uint64_t minU = kb.one & wMask;
+      const uint64_t maxU = (~kb.zero) & wMask;
+      const bool isLe = (expr.op == il::ExprOp::CmpLeU);
+      if (arm == 0) {
+        if (isLe ? (maxU <= c) : (maxU < c)) {
+          return function.constant(expr.type, 1);
+        }
+        if (isLe ? (minU > c) : (minU >= c)) {
+          return function.constant(expr.type, 0);
+        }
+      } else {
+        if (isLe ? (c <= minU) : (c < minU)) {
+          return function.constant(expr.type, 1);
+        }
+        if (isLe ? (c > maxU) : (c >= maxU)) {
+          return function.constant(expr.type, 0);
+        }
+      }
+      continue;
+    }
+
+    auto emitBool = [&](bool eqResult) -> il::ExprId {
+      const bool val = (expr.op == il::ExprOp::CmpEq) ? eqResult : !eqResult;
+      return function.constant(expr.type, val ? 1 : 0);
+    };
+
+    // KnownBits contradiction: if any known-1 bit is 0 in `c`, or any known-0
+    // bit is 1 in `c`, equality is impossible.
+    {
+      const analysis::KnownBits kb = analysis::computeKnownBits(function, varId, 8);
+      if (((kb.one & ~c) & wMask) != 0 || ((kb.zero & c) & wMask) != 0) {
+        return emitBool(false);
+      }
+    }
+
+    uint64_t k = 0;
+    if (lhs.op == il::ExprOp::Or && lhs.operandCount == 2) {
+      const bool hasK = function.asConstant(lhs.operands[1], k) ||
+                        function.asConstant(lhs.operands[0], k);
+      if (hasK) {
+        const uint64_t km = k & wMask;
+        if ((c & km) != km) {
+          return emitBool(false);
+        }
+      }
+    } else if (lhs.op == il::ExprOp::And && lhs.operandCount == 2) {
+      il::ExprId other{};
+      bool hasK = false;
+      if (function.asConstant(lhs.operands[1], k)) {
+        other = lhs.operands[0];
+        hasK = true;
+      } else if (function.asConstant(lhs.operands[0], k)) {
+        other = lhs.operands[1];
+        hasK = true;
+      }
+      if (hasK) {
+        const uint64_t km = k & wMask;
+        if ((c & ~km) != 0) {
+          return emitBool(false);
+        }
+        // Known-zero bit identities under `& 1` or `& 2`.
+        if (km == 1 && (isConsecutiveProduct(function, other) ||
+                        isSelfPlusLsb(function, other))) {
+          return emitBool(c == 0);
+        }
+        if (km == 2) {
+          const il::Expr& oe = function.expr(other);
+          if (oe.op == il::ExprOp::Mul && oe.operandCount == 2 &&
+              oe.operands[0] == oe.operands[1]) {
+            return emitBool(c == 0);
+          }
+        }
+      }
+    }
+  }
+  return {};
+}
+
 }  // namespace
 
 il::ExprId simplifyCompareExpr(il::Function& function, const il::Expr& expr, il::ExprId id) {
@@ -59,6 +222,9 @@ il::ExprId simplifyCompareExpr(il::Function& function, const il::Expr& expr, il:
         return function.constant(expr.type, expr.op == il::ExprOp::CmpNe ? 1 : 0);
       }
     }
+  }
+  if (const il::ExprId opaque = foldBitvectorOpaqueCompare(function, expr); opaque.valid()) {
+    return opaque;
   }
   if (const il::ExprId narrowed = matchShiftedCompare(function, expr); narrowed.valid()) {
     return narrowed;
