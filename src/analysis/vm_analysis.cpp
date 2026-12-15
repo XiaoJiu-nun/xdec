@@ -1752,6 +1752,21 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
                                           baseScore);
     };
 
+    auto extractDirectBcOff = [&](il::ExprId expr) -> std::optional<int64_t> {
+      if (!expr.valid()) return std::nullopt;
+      const DerefLoad ld =
+          inspectLoadedExpr(fn, unwrapCastsAndMasks(fn, expr, true), fwd);
+      if (ld.isLoad && !ld.slotInfo.isIndexed &&
+          ld.slotInfo.fixedSlot.has_value() &&
+          !ld.slotInfo.fixedSlot->base.isHostSp &&
+          ld.slotInfo.fixedSlot->base.kind == CanonicalBaseKind::EntryReg &&
+          ld.slotInfo.fixedSlot->offset >= 0 &&
+          ld.slotInfo.fixedSlot->offset <= 32) {
+        return ld.slotInfo.fixedSlot->offset;
+      }
+      return std::nullopt;
+    };
+
     auto findBasePtrRegLoad = [&](il::ExprId ptrExpr) -> DerefLoad {
       DerefLoad direct = inspectLoadedExpr(fn, ptrExpr, fwd);
       if (direct.isLoad && classifySlotRole(direct.slotInfo)) {
@@ -1808,8 +1823,41 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
           VmHandlerMatch m;
           m.kind = VmHandlerKind::RegStoreMem;
           m.bindings.offsets["mem_off"] = st.dst.slot.offset;
+          if (storeBits == 8 || storeBits == 16 || storeBits == 32 ||
+              storeBits == 64) {
+            m.bindings.offsets["mem_width"] = static_cast<int64_t>(storeBits / 8);
+          }
           if (ptrLoad.slotInfo.fixedSlot.has_value()) {
             m.bindings.offsets["base_off"] = ptrLoad.slotInfo.slot.offset;
+          } else if (ptrLoad.slotInfo.isIndexed) {
+            if (auto off = extractDirectBcOff(ptrLoad.slotInfo.slot.index)) {
+              m.bindings.offsets["dst_idx_off"] = *off;
+            }
+          }
+          if (valIsReg && valLoad.slotInfo.isIndexed) {
+            if (auto off = extractDirectBcOff(valLoad.slotInfo.slot.index)) {
+              m.bindings.offsets["src1_idx_off"] = *off;
+            }
+          } else if (valIsBcImm) {
+            m.bindings.offsets["imm_off"] = valLoad.slotInfo.fixedSlot->offset;
+          }
+          if (st.dst.isIndexed && st.dst.slot.scale == 1 &&
+              st.dst.slot.index.valid()) {
+            // Check whether the non-base term of `[base + off]` is a bytecode
+            // stream immediate or a second indexed VM register.
+            const il::ExprId offTerm =
+                findBasePtrRegLoad(st.dst.slot.base).isLoad ? st.dst.slot.index
+                                                            : st.dst.slot.base;
+            if (auto immOff = extractDirectBcOff(offTerm)) {
+              m.bindings.offsets["imm_off"] = *immOff;
+            } else {
+              const DerefLoad idxReg = inspectLoadedExpr(fn, offTerm, fwd);
+              if (idxReg.isLoad && idxReg.slotInfo.isIndexed) {
+                if (auto off = extractDirectBcOff(idxReg.slotInfo.slot.index)) {
+                  m.bindings.offsets["src2_idx_off"] = *off;
+                }
+              }
+            }
           }
           m.note = ptrLoad.slotInfo.isIndexed ? "indexed-ptr" : "fixed-ptr";
           consider(std::move(m), ptrLoad.slotInfo.isIndexed ? 91 : 86);
@@ -1836,6 +1884,14 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
               m.bindings.offsets["dst_off"] = st.dst.slot.offset;
             } else {
               m.bindings.offsets["scale"] = st.dst.slot.scale;
+              if (auto off = extractDirectBcOff(st.dst.slot.index)) {
+                m.bindings.offsets["dst_idx_off"] = *off;
+              }
+              if (src.slotInfo.isIndexed) {
+                if (auto off = extractDirectBcOff(src.slotInfo.slot.index)) {
+                  m.bindings.offsets["src1_idx_off"] = *off;
+                }
+              }
             }
             m.note = dstTag + "+idfold";
             const uint8_t mvBase =
@@ -2104,6 +2160,41 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
               m.bindings.offsets["dst_off"] = st.dst.slot.offset;
             } else {
               m.bindings.offsets["scale"] = st.dst.slot.scale;
+              auto getBcOff = [&](il::ExprId expr) -> std::optional<int64_t> {
+                if (!expr.valid()) return std::nullopt;
+                const DerefLoad ld =
+                    inspectLoadedExpr(fn, unwrapCastsAndMasks(fn, expr, true), fwd);
+                if (ld.isLoad && !ld.slotInfo.isIndexed &&
+                    ld.slotInfo.fixedSlot.has_value() &&
+                    !ld.slotInfo.fixedSlot->base.isHostSp &&
+                    ld.slotInfo.fixedSlot->base.kind == CanonicalBaseKind::EntryReg &&
+                    ld.slotInfo.fixedSlot->offset >= 0 &&
+                    ld.slotInfo.fixedSlot->offset <= 32) {
+                  return ld.slotInfo.fixedSlot->offset;
+                }
+                return std::nullopt;
+              };
+              if (auto off = getBcOff(st.dst.slot.index)) {
+                m.bindings.offsets["dst_idx_off"] = *off;
+              }
+              if (inner.isLoad && inner.slotInfo.isIndexed) {
+                if (auto off = getBcOff(inner.slotInfo.slot.index)) {
+                  m.bindings.offsets["src1_idx_off"] = *off;
+                }
+              }
+              if (outer.slotInfo.isIndexed && outer.slotInfo.slot.index.valid()) {
+                if (auto immOff = getBcOff(outer.slotInfo.slot.index)) {
+                  m.bindings.offsets["imm_off"] = *immOff;
+                } else {
+                  const DerefLoad idxReg =
+                      inspectLoadedExpr(fn, outer.slotInfo.slot.index, fwd);
+                  if (idxReg.isLoad && idxReg.slotInfo.isIndexed) {
+                    if (auto off = getBcOff(idxReg.slotInfo.slot.index)) {
+                      m.bindings.offsets["src2_idx_off"] = *off;
+                    }
+                  }
+                }
+              }
             }
             m.note = std::move(memNote);
             consider(std::move(m), scoreRegOp(89, false));
@@ -2149,6 +2240,14 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
             m.bindings.offsets["dst_off"] = st.dst.slot.offset;
           } else {
             m.bindings.offsets["scale"] = st.dst.slot.scale;
+            if (auto off = extractDirectBcOff(st.dst.slot.index)) {
+              m.bindings.offsets["dst_idx_off"] = *off;
+            }
+            if (src.slotInfo.isIndexed) {
+              if (auto off = extractDirectBcOff(src.slotInfo.slot.index)) {
+                m.bindings.offsets["src1_idx_off"] = *off;
+              }
+            }
           }
           m.note = dstTag;
           const uint8_t mvBase =
@@ -2236,6 +2335,9 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
         m.kind = VmHandlerKind::RegLoadConst;
         m.bindings.offsets["scale"] = st.dst.slot.scale;
         m.bindings.offsets["imm_off"] = src.slotInfo.fixedSlot->offset;
+        if (auto off = extractDirectBcOff(st.dst.slot.index)) {
+          m.bindings.offsets["dst_idx_off"] = *off;
+        }
         m.note = dstTag + (shiftedBc ? "+bcimm-shift" : "+bcimm");
         consider(std::move(m), scoreRegOp(86, false));
         continue;
@@ -2433,6 +2535,23 @@ VmHandlerMatch classifyVmHandlerSlice(const il::Function& fn,
     result.effects.push_back("ret");
   }
 
+  if (!result.bindings.offsets.contains("insn_bytes")) {
+    for (const AnalyzedStore& s2 : realStores) {
+      if (!s2.dst.valid || s2.dst.isIndexed || !s2.resolvedVal.valid()) continue;
+      const il::Expr& se = fn.expr(s2.resolvedVal);
+      if (se.op == il::ExprOp::Add && se.operandCount == 2 &&
+          fn.expr(se.operands[0]).op == il::ExprOp::EntryReg) {
+        uint64_t step = 0;
+        if (fn.asConstant(se.operands[1], step) &&
+            (step == 8 || step == 12 || step == 16 || step == 24 ||
+             step == 32 || step == 48 || step == 64)) {
+          result.bindings.offsets["insn_bytes"] = static_cast<int64_t>(step);
+          break;
+        }
+      }
+    }
+  }
+
   return result;
 }
 
@@ -2609,13 +2728,349 @@ VmHandlerMatch analyzeVmHandlerFunction(const il::Function& fn,
     effectiveProfile = inferVmContextProfile(fn, single);
     profilePtr = &effectiveProfile;
   }
+  auto ensureDirectStepBytes = [&](VmHandlerMatch& hm) {
+    if (hm.kind == VmHandlerKind::Unknown ||
+        hm.bindings.offsets.contains("insn_bytes")) {
+      return;
+    }
+    for (const il::BlockId bid : fn.blockHandles()) {
+      for (const il::OpId oid : fn.block(bid).ops) {
+        const il::Op& op = fn.op(oid);
+        if (op.code != il::OpCode::Store) continue;
+        const auto ops = fn.operands(op);
+        if (ops.size() < 2) continue;
+        const il::Expr& ve = fn.expr(ops[1]);
+        uint64_t step = 0;
+        if (ve.op == il::ExprOp::Add && ve.operandCount == 2 &&
+            fn.expr(ve.operands[0]).op == il::ExprOp::EntryReg &&
+            fn.asConstant(ve.operands[1], step) &&
+            (step == 8 || step == 12 || step == 16 || step == 24 ||
+             step == 32 || step == 48 || step == 64)) {
+          hm.bindings.offsets["insn_bytes"] = static_cast<int64_t>(step);
+          return;
+        }
+      }
+    }
+  };
+  auto enrichDirectBranch = [&](VmHandlerMatch& hm) {
+    if (hm.kind != VmHandlerKind::VmCondJump &&
+        hm.kind != VmHandlerKind::VmJump &&
+        hm.kind != VmHandlerKind::VmCall) {
+      return;
+    }
+    const ForwardedLoadMap emptyFwd;
+    auto inspectBcLoad = [&](il::ExprId eid)
+        -> std::optional<std::tuple<int64_t, uint32_t, bool>> {
+      if (!eid.valid() || !fn.hasExpr(eid)) return std::nullopt;
+      bool isSigned = false;
+      il::ExprId cur = eid;
+      for (int depth = 0; depth < 6 && cur.valid() && fn.hasExpr(cur); ++depth) {
+        const il::Expr& e = fn.expr(cur);
+        if (e.op == il::ExprOp::SExt && e.operandCount == 1) {
+          isSigned = true;
+          cur = e.operands[0];
+          continue;
+        }
+        if ((e.op == il::ExprOp::ZExt || e.op == il::ExprOp::Trunc ||
+             e.op == il::ExprOp::Bitcast) &&
+            e.operandCount == 1) {
+          cur = e.operands[0];
+          continue;
+        }
+        break;
+      }
+      const DerefLoad ld = inspectLoadedExpr(fn, cur, emptyFwd);
+      if (!ld.isLoad || ld.slotInfo.isIndexed ||
+          !ld.slotInfo.fixedSlot.has_value() ||
+          ld.slotInfo.fixedSlot->base.isHostSp ||
+          ld.slotInfo.fixedSlot->base.kind != CanonicalBaseKind::EntryReg) {
+        return std::nullopt;
+      }
+      const int64_t off = ld.slotInfo.fixedSlot->offset;
+      if (off < 0 || off > 32) return std::nullopt;
+      uint32_t loadBits = 64;
+      if (cur.valid() && fn.hasExpr(cur)) {
+        const uint32_t b = fn.expr(cur).type.bits();
+        if (b == 8 || b == 16 || b == 32 || b == 64) loadBits = b;
+      }
+      if (loadBits == 64) isSigned = true;
+      return std::make_tuple(off, loadBits / 8U, isSigned);
+    };
+    auto findJumpInBlock = [&](il::BlockId bid)
+        -> std::optional<std::tuple<int64_t, uint32_t, bool, uint32_t>> {
+      if (!bid.valid() || !fn.hasBlock(bid)) return std::nullopt;
+      for (const il::OpId oid : fn.block(bid).ops) {
+        const il::Op& op = fn.op(oid);
+        if (op.code != il::OpCode::Store) continue;
+        const auto ops = fn.operands(op);
+        if (ops.size() < 2 || !ops[1].valid() || !fn.hasExpr(ops[1])) continue;
+        const il::Expr& ve = fn.expr(ops[1]);
+        if (ve.op != il::ExprOp::Add || ve.operandCount != 2) continue;
+        il::ExprId deltaExpr{};
+        if (fn.expr(ve.operands[0]).op == il::ExprOp::EntryReg) {
+          deltaExpr = ve.operands[1];
+        } else if (fn.expr(ve.operands[1]).op == il::ExprOp::EntryReg) {
+          deltaExpr = ve.operands[0];
+        } else {
+          continue;
+        }
+        uint32_t shift = 0;
+        il::ExprId inner = deltaExpr;
+        if (inner.valid() && fn.hasExpr(inner)) {
+          const il::Expr& de = fn.expr(inner);
+          uint64_t shAmt = 0;
+          if (de.op == il::ExprOp::Shl && de.operandCount == 2 &&
+              fn.asConstant(de.operands[1], shAmt) && shAmt <= 8) {
+            shift = static_cast<uint32_t>(shAmt);
+            inner = de.operands[0];
+          }
+        }
+        if (auto bc = inspectBcLoad(inner)) {
+          return std::make_tuple(std::get<0>(*bc), std::get<1>(*bc),
+                                 std::get<2>(*bc), shift);
+        }
+      }
+      return std::nullopt;
+    };
+
+    if (hm.kind == VmHandlerKind::VmJump || hm.kind == VmHandlerKind::VmCall) {
+      for (const il::BlockId bid : fn.blockHandles()) {
+        if (auto jmp = findJumpInBlock(bid)) {
+          hm.bindings.offsets["imm_off"] = std::get<0>(*jmp);
+          hm.bindings.offsets["imm_bytes"] = static_cast<int64_t>(std::get<1>(*jmp));
+          hm.bindings.offsets["imm_signed"] = std::get<2>(*jmp) ? 1 : 0;
+          hm.bindings.offsets["jmp_shift"] = static_cast<int64_t>(std::get<3>(*jmp));
+          if (hm.kind == VmHandlerKind::VmCall) {
+            hm.bindings.offsets["call_rel"] = 1;
+          }
+          return;
+        }
+      }
+      if (hm.kind == VmHandlerKind::VmCall) {
+        // Check if this helper call writes its result into an indexed VM register
+        // (e.g. `R[dst] = helper(ctx, *(vPC + imm_off))`).
+        for (const il::BlockId bid : fn.blockHandles()) {
+          for (const il::OpId oid : fn.block(bid).ops) {
+            const il::Op& op = fn.op(oid);
+            if (op.code != il::OpCode::Store) continue;
+            const auto ops = fn.operands(op);
+            if (ops.size() < 2 || !ops[0].valid()) continue;
+            const ResolvedSlotInfo dst = inspectAddress(fn, ops[0], emptyFwd);
+            if (dst.valid && dst.isIndexed && dst.slot.scale >= 4) {
+              if (auto bc = inspectBcLoad(dst.slot.index)) {
+                hm.bindings.offsets["dst_idx_off"] = std::get<0>(*bc);
+                break;
+              }
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    for (const il::BlockId bid : fn.blockHandles()) {
+      const il::Block& blk = fn.block(bid);
+      if (blk.empty()) continue;
+      const il::Op& term = fn.op(blk.terminator());
+      if (term.code != il::OpCode::CondBranch) continue;
+      const auto ops = fn.operands(term);
+      const auto tgts = fn.targets(term);
+      if (ops.empty() || tgts.size() < 2) continue;
+
+      const auto trueJmp = findJumpInBlock(tgts[0]);
+      const auto falseJmp = findJumpInBlock(tgts[1]);
+      if (!trueJmp.has_value() && !falseJmp.has_value()) continue;
+
+      const bool takenIsFalse = !trueJmp.has_value() && falseJmp.has_value();
+      const auto& jmp = takenIsFalse ? *falseJmp : *trueJmp;
+      hm.bindings.offsets["imm_off"] = std::get<0>(jmp);
+      hm.bindings.offsets["imm_bytes"] = static_cast<int64_t>(std::get<1>(jmp));
+      hm.bindings.offsets["imm_signed"] = std::get<2>(jmp) ? 1 : 0;
+      hm.bindings.offsets["jmp_shift"] = static_cast<int64_t>(std::get<3>(jmp));
+
+      bool invert = takenIsFalse;
+      il::ExprId condId = ops[0];
+      for (int d = 0; d < 4 && condId.valid() && fn.hasExpr(condId); ++d) {
+        const il::Expr& ce = fn.expr(condId);
+        if (ce.op == il::ExprOp::Not && ce.operandCount == 1) {
+          invert = !invert;
+          condId = ce.operands[0];
+          continue;
+        }
+        break;
+      }
+      if (!condId.valid() || !fn.hasExpr(condId)) break;
+      const il::Expr& ce = fn.expr(condId);
+      if (il::info(ce.op).category != il::ExprCategory::IntCompare ||
+          ce.operandCount != 2) {
+        break;
+      }
+      il::ExprOp cmpOp = ce.op;
+      il::ExprId lhs = ce.operands[0];
+      il::ExprId rhs = ce.operands[1];
+      if (invert) {
+        switch (cmpOp) {
+          case il::ExprOp::CmpEq: cmpOp = il::ExprOp::CmpNe; break;
+          case il::ExprOp::CmpNe: cmpOp = il::ExprOp::CmpEq; break;
+          case il::ExprOp::CmpLtU: cmpOp = il::ExprOp::CmpLeU; std::swap(lhs, rhs); break;
+          case il::ExprOp::CmpLeU: cmpOp = il::ExprOp::CmpLtU; std::swap(lhs, rhs); break;
+          case il::ExprOp::CmpLtS: cmpOp = il::ExprOp::CmpLeS; std::swap(lhs, rhs); break;
+          case il::ExprOp::CmpLeS: cmpOp = il::ExprOp::CmpLtS; std::swap(lhs, rhs); break;
+          default: break;
+        }
+      }
+      hm.aluOp = cmpOp;
+
+      auto extractRegIdx = [&](il::ExprId eid) -> std::optional<int64_t> {
+        const DerefLoad ld =
+            inspectLoadedExpr(fn, unwrapCastsAndMasks(fn, eid, true), emptyFwd);
+        if (ld.isLoad && ld.slotInfo.isIndexed) {
+          if (auto bc = inspectBcLoad(ld.slotInfo.slot.index)) {
+            return std::get<0>(*bc);
+          }
+        }
+        return std::nullopt;
+      };
+
+      const auto lhsReg = extractRegIdx(lhs);
+      const auto rhsReg = extractRegIdx(rhs);
+      if (lhsReg.has_value() && rhsReg.has_value()) {
+        hm.bindings.offsets["src1_idx_off"] = *lhsReg;
+        hm.bindings.offsets["src2_idx_off"] = *rhsReg;
+      } else if (lhsReg.has_value()) {
+        hm.bindings.offsets["src1_idx_off"] = *lhsReg;
+        uint64_t cval = 0;
+        if (auto bc = inspectBcLoad(rhs)) {
+          hm.bindings.offsets["cmp_imm_off"] = std::get<0>(*bc);
+          hm.bindings.offsets["cmp_imm_bytes"] = static_cast<int64_t>(std::get<1>(*bc));
+          hm.bindings.offsets["cmp_imm_signed"] = std::get<2>(*bc) ? 1 : 0;
+        } else if (fn.asConstant(rhs, cval)) {
+          hm.bindings.consts["cmp_imm"] = cval;
+        }
+      } else if (rhsReg.has_value()) {
+        hm.bindings.offsets["src1_idx_off"] = *rhsReg;
+        hm.bindings.offsets["cmp_swap"] = 1;
+        uint64_t cval = 0;
+        if (auto bc = inspectBcLoad(lhs)) {
+          hm.bindings.offsets["cmp_imm_off"] = std::get<0>(*bc);
+          hm.bindings.offsets["cmp_imm_bytes"] = static_cast<int64_t>(std::get<1>(*bc));
+          hm.bindings.offsets["cmp_imm_signed"] = std::get<2>(*bc) ? 1 : 0;
+        } else if (fn.asConstant(lhs, cval)) {
+          hm.bindings.consts["cmp_imm"] = cval;
+        }
+      }
+      break;
+    }
+  };
+  auto detectDirectEpilogueRet = [&](VmHandlerMatch& hm) {
+    // A direct-threaded VM epilogue/return handler restores saved frame slots
+    // (bulk register-window / callee-saved restores) and reloads vPC from a
+    // saved link slot rather than advancing `EntryReg(vPC) + step`.
+    if (hm.kind != VmHandlerKind::VmCall ||
+        hm.bindings.offsets.contains("insn_bytes")) {
+      return;
+    }
+    const ForwardedLoadMap emptyFwd;
+    std::size_t restoreStores = 0;
+    bool reloadsVpcFromSavedLink = false;
+    bool hasTailIndirectDispatch = false;
+    for (const il::BlockId bid : fn.blockHandles()) {
+      const il::Block& blk = fn.block(bid);
+      if (!blk.empty()) {
+        const il::OpCode tc = fn.op(blk.terminator()).code;
+        if (tc == il::OpCode::IndirectBranch || tc == il::OpCode::Unimplemented) {
+          hasTailIndirectDispatch = true;
+        }
+      }
+      for (const il::OpId oid : blk.ops) {
+        const il::Op& op = fn.op(oid);
+        if (op.code != il::OpCode::Store) continue;
+        const auto ops = fn.operands(op);
+        if (ops.size() < 2 || !ops[0].valid() || !ops[1].valid()) continue;
+        const ResolvedSlotInfo dst = inspectAddress(fn, ops[0], emptyFwd);
+        if (dst.valid && !dst.isIndexed && dst.fixedSlot.has_value() &&
+            !dst.fixedSlot->base.isHostSp &&
+            dst.fixedSlot->base.kind == CanonicalBaseKind::EntryReg) {
+          const DerefLoad valLd = inspectLoadedExpr(fn, ops[1], emptyFwd);
+          if (valLd.isLoad) {
+            ++restoreStores;
+          }
+          const il::Expr& ve = fn.expr(ops[1]);
+          uint64_t step = 0;
+          if (ve.op == il::ExprOp::Add && ve.operandCount == 2 &&
+              fn.asConstant(ve.operands[1], step) && step >= 4 && step <= 64 &&
+              fn.expr(ve.operands[0]).op != il::ExprOp::EntryReg) {
+            const DerefLoad linkLd =
+                inspectLoadedExpr(fn, ve.operands[0], emptyFwd);
+            if (linkLd.isLoad && linkLd.slotInfo.fixedSlot.has_value() &&
+                !linkLd.slotInfo.fixedSlot->base.isHostSp) {
+              reloadsVpcFromSavedLink = true;
+            }
+          }
+        }
+      }
+    }
+    if (hasTailIndirectDispatch && reloadsVpcFromSavedLink && restoreStores >= 8) {
+      hm.kind = VmHandlerKind::VmRet;
+      hm.note = "direct-epilogue-ret";
+    }
+  };
+  auto detectDirectPrologue = [&](VmHandlerMatch& hm) {
+    // A direct-threaded VM function prologue adjusts the VM frame/stack pointer,
+    // bulk-spills >= 8 register-window/frame slots, does NOT write an indexed
+    // VM register, and linearly advances `vPC += insn_bytes`.
+    if (hm.kind != VmHandlerKind::VmCall ||
+        !hm.bindings.offsets.contains("insn_bytes")) {
+      return;
+    }
+    const ForwardedLoadMap emptyFwd;
+    std::size_t frameSaveStores = 0;
+    bool writesIndexedReg = false;
+    bool hasTailIndirectDispatch = false;
+    for (const il::BlockId bid : fn.blockHandles()) {
+      const il::Block& blk = fn.block(bid);
+      if (!blk.empty()) {
+        const il::OpCode tc = fn.op(blk.terminator()).code;
+        if (tc == il::OpCode::IndirectBranch || tc == il::OpCode::Unimplemented) {
+          hasTailIndirectDispatch = true;
+        }
+      }
+      for (const il::OpId oid : blk.ops) {
+        const il::Op& op = fn.op(oid);
+        if (op.code != il::OpCode::Store) continue;
+        const auto ops = fn.operands(op);
+        if (ops.size() < 2 || !ops[0].valid() || !ops[1].valid()) continue;
+        const ResolvedSlotInfo dst = inspectAddress(fn, ops[0], emptyFwd);
+        if (dst.valid && dst.isIndexed && dst.slot.scale >= 4) {
+          writesIndexedReg = true;
+        }
+        const DerefLoad valLd = inspectLoadedExpr(fn, ops[1], emptyFwd);
+        if (valLd.isLoad) {
+          ++frameSaveStores;
+        }
+      }
+    }
+    if (hasTailIndirectDispatch && !writesIndexedReg && frameSaveStores >= 8) {
+      hm.kind = VmHandlerKind::DispatcherOverhead;
+      hm.note = "direct-prologue";
+    }
+  };
   VmHandlerMatch m =
       classifyVmHandlerSlice(fn, slice, *profilePtr, options);
   if (m.kind != VmHandlerKind::Unknown) {
+    ensureDirectStepBytes(m);
+    detectDirectEpilogueRet(m);
+    detectDirectPrologue(m);
+    enrichDirectBranch(m);
     return m;
   }
   if (options.profileOverride == nullptr) {
-    return classifyVmHandler(fn);
+    VmHandlerMatch fallback = classifyVmHandler(fn);
+    ensureDirectStepBytes(fallback);
+    detectDirectEpilogueRet(fallback);
+    detectDirectPrologue(fallback);
+    enrichDirectBranch(fallback);
+    return fallback;
   }
   return m;
 }

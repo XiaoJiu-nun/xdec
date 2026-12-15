@@ -796,3 +796,197 @@ TEST_CASE("VmBytecodeLifter honors per-opcode polymorphic byte offsets and 16B/3
   REQUIRE(decompiled.hasValue());
   CHECK(decompiled->cSource.find("0xffff") != std::string::npos);
 }
+
+TEST_CASE("VmBytecodeLifter handles variable-width cond-jump, store-mem, call, and high-register live-in ABI",
+          "[devirt][vm-lifter]") {
+  xdec::analysis::VmAnalysisResult vm;
+  {
+    xdec::analysis::VmAnalyzedEntry eCall;
+    eCall.opcode = 1;
+    eCall.match.kind = xdec::analysis::VmHandlerKind::VmCall;
+    eCall.match.bindings.consts["target"] = 0x401000;
+    eCall.match.bindings.offsets["insn_bytes"] = 16;
+    vm.entries.push_back(std::move(eCall));
+
+    xdec::analysis::VmAnalyzedEntry eLoad;
+    eLoad.opcode = 2;
+    eLoad.match.kind = xdec::analysis::VmHandlerKind::RegLoadMem;
+    eLoad.match.bindings.offsets["dst_idx_off"] = 3;
+    eLoad.match.bindings.offsets["src1_idx_off"] = 7;
+    eLoad.match.bindings.offsets["imm_off"] = 8;
+    eLoad.match.bindings.offsets["insn_bytes"] = 16;
+    vm.entries.push_back(std::move(eLoad));
+
+    xdec::analysis::VmAnalyzedEntry eBr;
+    eBr.opcode = 3;
+    eBr.match.kind = xdec::analysis::VmHandlerKind::VmCondJump;
+    eBr.match.aluOp = il::ExprOp::CmpEq;
+    eBr.match.bindings.offsets["src1_idx_off"] = 6;
+    eBr.match.bindings.offsets["cmp_imm_off"] = 8;
+    eBr.match.bindings.offsets["cmp_imm_bytes"] = 4;
+    eBr.match.bindings.offsets["cmp_imm_signed"] = 1;
+    eBr.match.bindings.offsets["imm_off"] = 0xc;
+    eBr.match.bindings.offsets["imm_bytes"] = 4;
+    eBr.match.bindings.offsets["imm_signed"] = 1;
+    eBr.match.bindings.offsets["jmp_shift"] = 4;
+    eBr.match.bindings.offsets["insn_bytes"] = 32;
+    vm.entries.push_back(std::move(eBr));
+
+    xdec::analysis::VmAnalyzedEntry eStore;
+    eStore.opcode = 4;
+    eStore.match.kind = xdec::analysis::VmHandlerKind::RegStoreMem;
+    eStore.match.bindings.offsets["dst_idx_off"] = 4;
+    eStore.match.bindings.offsets["src1_idx_off"] = 6;
+    eStore.match.bindings.offsets["imm_off"] = 8;
+    eStore.match.bindings.offsets["mem_width"] = 2;
+    eStore.match.bindings.offsets["insn_bytes"] = 16;
+    vm.entries.push_back(std::move(eStore));
+
+    xdec::analysis::VmAnalyzedEntry eRet;
+    eRet.opcode = 5;
+    eRet.match.kind = xdec::analysis::VmHandlerKind::VmRet;
+    eRet.match.bindings.offsets["insn_bytes"] = 16;
+    vm.entries.push_back(std::move(eRet));
+  }
+
+  // Layout (96 bytes):
+  //   +0x00 (16B): call 0x401000
+  //   +0x10 (16B): r8 = *(uint64_t*)(r24 + 0x8)
+  //   +0x20 (32B): if (r8 == 0) goto +0x20 + (3 << 4) = +0x50
+  //   +0x40 (16B): *(uint16_t*)(r26 + 0x18) = (uint16_t)r8
+  //   +0x50 (16B): ret
+  std::vector<uint8_t> bc(96, 0);
+  bc[0x00] = 1;
+  bc[0x10] = 2; bc[0x10 + 3] = 8; bc[0x10 + 7] = 24; bc[0x10 + 8] = 8;
+  bc[0x20] = 3; bc[0x20 + 6] = 8; bc[0x20 + 0xc] = 3;
+  bc[0x40] = 4; bc[0x40 + 4] = 26; bc[0x40 + 6] = 8; bc[0x40 + 8] = 0x18;
+  bc[0x50] = 5;
+
+  xdec::devirt::VmBytecodeLiftOptions opts;
+  opts.entryVa = 0x10000;
+  opts.virtualRegCount = 8;
+  opts.rawReader = [&](uint64_t va, std::span<std::byte> out) -> xdec::Result<void> {
+    if (va < 0x10000 || va + out.size() > 0x10000 + bc.size()) {
+      return xdec::err(xdec::DiagCode::UnmappedAddress, "oob");
+    }
+    std::memcpy(out.data(), bc.data() + (va - 0x10000), out.size());
+    return {};
+  };
+
+  auto lifted = xdec::devirt::VmBytecodeLifter::lift(vm, opts);
+  REQUIRE(lifted.hasValue());
+  CHECK(lifted->instructionsLifted == 5);
+  CHECK(lifted->function->registers().size() >= 27);
+  // Both high live-in registers (r24, r26) should be preserved across VmCall.
+  CHECK(lifted->abi.intArgRegs.size() >= 2);
+  CHECK(lifted->abi.intArgRegs.size() <= 8);
+  CHECK(!lifted->abi.calleeSavedRegs.empty());
+
+  xdec::pass::Registry reg;
+  xdec::passes::registerBuiltinPasses(reg);
+  DecompileFromILOptions decOpts;
+  decOpts.abi = lifted->abi;
+  auto decompiled = decompileFromIL(std::move(lifted->function), reg, decOpts);
+  REQUIRE(decompiled.hasValue());
+  CHECK(decompiled->cSource.find("sub_401000") != std::string::npos);
+  CHECK(decompiled->cSource.find("uint16_t") != std::string::npos);
+  CHECK(decompiled->cSource.find("/*undef*/") == std::string::npos);
+}
+
+TEST_CASE("VmBytecodeLifter caps live-in ABI args at 8 and lifts signed relative VmJump loops",
+          "[devirt][vm-lifter]") {
+  xdec::analysis::VmAnalysisResult vm;
+  {
+    xdec::analysis::VmAnalyzedEntry eCall;
+    eCall.opcode = 1;
+    eCall.match.kind = xdec::analysis::VmHandlerKind::VmCall;
+    eCall.match.bindings.consts["target"] = 0x500000;
+    eCall.match.bindings.offsets["insn_bytes"] = 16;
+    vm.entries.push_back(std::move(eCall));
+
+    xdec::analysis::VmAnalyzedEntry eAdd;
+    eAdd.opcode = 2;
+    eAdd.match.kind = xdec::analysis::VmHandlerKind::RegBinOp;
+    eAdd.match.aluOp = il::ExprOp::Add;
+    eAdd.match.bindings.offsets["dst_idx_off"] = 2;
+    eAdd.match.bindings.offsets["src1_idx_off"] = 3;
+    eAdd.match.bindings.offsets["src2_idx_off"] = 4;
+    eAdd.match.bindings.offsets["insn_bytes"] = 16;
+    vm.entries.push_back(std::move(eAdd));
+
+    xdec::analysis::VmAnalyzedEntry eBr;
+    eBr.opcode = 3;
+    eBr.match.kind = xdec::analysis::VmHandlerKind::VmCondJump;
+    eBr.match.aluOp = il::ExprOp::CmpEq;
+    eBr.match.bindings.offsets["src1_idx_off"] = 6;
+    eBr.match.bindings.offsets["cmp_imm_off"] = 8;
+    eBr.match.bindings.offsets["cmp_imm_bytes"] = 4;
+    eBr.match.bindings.offsets["imm_off"] = 0xc;
+    eBr.match.bindings.offsets["imm_bytes"] = 4;
+    eBr.match.bindings.offsets["imm_signed"] = 1;
+    eBr.match.bindings.offsets["jmp_shift"] = 4;
+    eBr.match.bindings.offsets["insn_bytes"] = 32;
+    vm.entries.push_back(std::move(eBr));
+
+    xdec::analysis::VmAnalyzedEntry eJmp;
+    eJmp.opcode = 4;
+    eJmp.match.kind = xdec::analysis::VmHandlerKind::VmJump;
+    eJmp.match.bindings.offsets["imm_off"] = 8;
+    eJmp.match.bindings.offsets["imm_bytes"] = 8;
+    eJmp.match.bindings.offsets["imm_signed"] = 1;
+    eJmp.match.bindings.offsets["jmp_shift"] = 4;
+    eJmp.match.bindings.offsets["insn_bytes"] = 16;
+    vm.entries.push_back(std::move(eJmp));
+
+    xdec::analysis::VmAnalyzedEntry eRet;
+    eRet.opcode = 5;
+    eRet.match.kind = xdec::analysis::VmHandlerKind::VmRet;
+    eRet.match.bindings.offsets["insn_bytes"] = 16;
+    vm.entries.push_back(std::move(eRet));
+  }
+
+  // Read 10 distinct live-in regs (r1..r10) + VmCall + backward VmJump loop (-3 << 4 = -0x30).
+  // +0x00: call 0x500000
+  // +0x10..+0x50: 5x add reading (r1,r2), (r3,r4), (r5,r6), (r7,r8), (r9,r10) into r0
+  // +0x60 (32B): if (r0 == 0) goto +0x60 + (3 << 4) = +0x90
+  // +0x80 (16B): jmp +0x80 + (-2 << 4) = +0x60 (backward loop edge)
+  // +0x90 (16B): ret
+  std::vector<uint8_t> bc(0xa0, 0);
+  bc[0x00] = 1;
+  for (uint8_t k = 0; k < 5; ++k) {
+    const std::size_t off = 0x10U + static_cast<std::size_t>(k) * 0x10U;
+    bc[off] = 2;
+    bc[off + 2] = 0;
+    bc[off + 3] = static_cast<uint8_t>(1 + k * 2);
+    bc[off + 4] = static_cast<uint8_t>(2 + k * 2);
+  }
+  bc[0x60] = 3; bc[0x60 + 6] = 0; bc[0x60 + 0xc] = 3;
+  bc[0x80] = 4;
+  const int64_t backDelta = -2;
+  std::memcpy(bc.data() + 0x88, &backDelta, sizeof(backDelta));
+  bc[0x90] = 5;
+
+  xdec::devirt::VmBytecodeLiftOptions opts;
+  opts.entryVa = 0x20000;
+  opts.virtualRegCount = 4;
+  opts.rawReader = [&](uint64_t va, std::span<std::byte> out) -> xdec::Result<void> {
+    if (va < 0x20000 || va + out.size() > 0x20000 + bc.size()) {
+      return xdec::err(xdec::DiagCode::UnmappedAddress, "oob");
+    }
+    std::memcpy(out.data(), bc.data() + (va - 0x20000), out.size());
+    return {};
+  };
+
+  auto lifted = xdec::devirt::VmBytecodeLifter::lift(vm, opts);
+  REQUIRE(lifted.hasValue());
+  CHECK(lifted->instructionsLifted == 9);
+  CHECK(lifted->abi.intArgRegs.size() == 8);
+
+  xdec::pass::Registry reg;
+  xdec::passes::registerBuiltinPasses(reg);
+  DecompileFromILOptions decOpts;
+  decOpts.abi = lifted->abi;
+  auto decompiled = decompileFromIL(std::move(lifted->function), reg, decOpts);
+  REQUIRE(decompiled.hasValue());
+  CHECK(decompiled->cSource.find("sub_500000") != std::string::npos);
+}

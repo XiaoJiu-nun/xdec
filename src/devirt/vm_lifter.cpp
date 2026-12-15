@@ -81,6 +81,8 @@ struct DecodedInsn {
   uint64_t src1Idx = 0;
   uint64_t src2Idx = 0;
   uint64_t immVal = 0;
+  uint64_t cmpImmVal = 0;
+  bool hasCmpImm = false;
   bool hasDecodedOperands = false;
   const analysis::VmAnalyzedEntry* handler = nullptr;
   std::optional<uint64_t> targetVa;
@@ -272,19 +274,31 @@ VmInsnEncoding VmBytecodeLifter::inferEncoding(
     enc.immMask = 0;
   }
 
-  // If no packed bitfields were found but handlers read bytecode-stream
-  // immediates at a fixed byte offset (`imm_off`), infer a direct-threaded
-  // byte-offset layout automatically.
-  if (allFields.empty()) {
+  // Infer a direct-threaded byte-offset layout whenever direct byte-offset
+  // handlers (carrying `imm_off` / `dst_idx_off` / `insn_bytes`) outnumber
+  // packed-bitfield handlers (robust against stray helper entries in a table).
+  {
+    std::size_t bitfieldHandlers = 0;
+    std::size_t directByteHandlers = 0;
     std::unordered_map<int64_t, uint32_t> immOffVotes;
     for (const auto& entry : vm.entries) {
-      if (const auto it = entry.match.bindings.offsets.find("imm_off");
-          it != entry.match.bindings.offsets.end() && it->second > 0 &&
-          it->second <= 24) {
+      if (!entry.match.bitfields.empty()) {
+        ++bitfieldHandlers;
+      }
+      const auto& offs = entry.match.bindings.offsets;
+      const bool hasDirectMeta = offs.contains("imm_off") ||
+                                 offs.contains("dst_idx_off") ||
+                                 offs.contains("src1_idx_off") ||
+                                 offs.contains("insn_bytes");
+      if (hasDirectMeta) {
+        ++directByteHandlers;
+      }
+      if (const auto it = offs.find("imm_off");
+          it != offs.end() && it->second > 0 && it->second <= 24) {
         ++immOffVotes[it->second];
       }
     }
-    if (!immOffVotes.empty()) {
+    if (directByteHandlers > bitfieldHandlers && !immOffVotes.empty()) {
       int64_t bestImmOff = 8;
       uint32_t bestVotes = 0;
       for (const auto& [off, cnt] : immOffVotes) {
@@ -389,6 +403,12 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
       uint32_t src1Off = bl.src1Offset;
       uint32_t src2Off = bl.src2Offset;
       uint32_t immOff = bl.immOffset;
+      uint32_t immBytes = bl.immBytes;
+      bool immSigned = enc.immSigned;
+      uint64_t jumpScale = bl.jumpScaleBytes;
+      int32_t cmpImmOff = -1;
+      uint32_t cmpImmBytes = 4;
+      bool cmpImmSigned = true;
       if (insn.handler != nullptr) {
         const auto& offs = insn.handler->match.bindings.offsets;
         if (const auto it = offs.find("dst_idx_off"); it != offs.end() && it->second >= 0) {
@@ -403,6 +423,29 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
         if (const auto it = offs.find("imm_off"); it != offs.end() && it->second >= 0) {
           immOff = static_cast<uint32_t>(it->second);
         }
+        if (const auto it = offs.find("imm_bytes");
+            it != offs.end() &&
+            (it->second == 1 || it->second == 2 || it->second == 4 || it->second == 8)) {
+          immBytes = static_cast<uint32_t>(it->second);
+        }
+        if (const auto it = offs.find("imm_signed"); it != offs.end()) {
+          immSigned = (it->second != 0);
+        }
+        if (const auto it = offs.find("jmp_shift");
+            it != offs.end() && it->second >= 0 && it->second <= 8) {
+          jumpScale = uint64_t{1} << static_cast<unsigned>(it->second);
+        }
+        if (const auto it = offs.find("cmp_imm_off"); it != offs.end() && it->second >= 0) {
+          cmpImmOff = static_cast<int32_t>(it->second);
+        }
+        if (const auto it = offs.find("cmp_imm_bytes");
+            it != offs.end() &&
+            (it->second == 1 || it->second == 2 || it->second == 4 || it->second == 8)) {
+          cmpImmBytes = static_cast<uint32_t>(it->second);
+        }
+        if (const auto it = offs.find("cmp_imm_signed"); it != offs.end()) {
+          cmpImmSigned = (it->second != 0);
+        }
       }
       if (auto d = readWord(options, curVa + dstOff, bl.regIndexBytes)) {
         insn.dstIdx = *d;
@@ -413,11 +456,21 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
       if (auto s2 = readWord(options, curVa + src2Off, bl.regIndexBytes)) {
         insn.src2Idx = *s2;
       }
-      if (auto iv = readWord(options, curVa + immOff, bl.immBytes)) {
-        const uint64_t imask = fullMask(bl.immBytes * 8U);
-        insn.immVal = enc.immSigned
+      if (auto iv = readWord(options, curVa + immOff, immBytes)) {
+        const uint64_t imask = fullMask(immBytes * 8U);
+        insn.immVal = immSigned
                           ? static_cast<uint64_t>(signExtendField(*iv, imask))
                           : (*iv & imask);
+      }
+      if (cmpImmOff >= 0) {
+        if (auto cv = readWord(options, curVa + static_cast<uint64_t>(cmpImmOff),
+                               cmpImmBytes)) {
+          const uint64_t cmask = fullMask(cmpImmBytes * 8U);
+          insn.cmpImmVal = cmpImmSigned
+                               ? static_cast<uint64_t>(signExtendField(*cv, cmask))
+                               : (*cv & cmask);
+          insn.hasCmpImm = true;
+        }
       }
       insn.hasDecodedOperands = true;
 
@@ -426,7 +479,7 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
         const int64_t delta = static_cast<int64_t>(insn.immVal);
         decodedJumpTarget = static_cast<uint64_t>(
             static_cast<int64_t>(basePc) +
-            delta * static_cast<int64_t>(bl.jumpScaleBytes));
+            delta * static_cast<int64_t>(jumpScale));
       } else {
         decodedJumpTarget = insn.immVal;
       }
@@ -486,6 +539,10 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
         worklist.insert(nextVa);
       }
     } else {
+      if (kind == analysis::VmHandlerKind::VmCall && insn.handler != nullptr &&
+          insn.handler->match.bindings.offsets.contains("call_rel")) {
+        insn.targetVa = decodedJumpTarget;
+      }
       if (decodedMap.size() + worklist.size() < options.maxInstructions) {
         worklist.insert(nextVa);
       }
@@ -516,26 +573,163 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
         leaders.insert(orderedVas[idx + 1]);
       }
     } else if (idx + 1 < orderedVas.size() &&
-               orderedVas[idx + 1] != insn.va + enc.wordBytes) {
+               orderedVas[idx + 1] != insn.va + insn.insnBytes) {
       leaders.insert(orderedVas[idx + 1]);
     }
   }
 
   // 2. Build RegisterFile & AbiSpec for the lifted VM function.
+  // Auto-expand virtual register count when direct-threaded bytecode indexes
+  // higher virtual registers (e.g. 32-register VM files) to avoid aliasing.
+  std::size_t effectiveRegCount = options.virtualRegCount;
+  if (useByteLayout) {
+    for (const uint64_t va : orderedVas) {
+      const DecodedInsn& insn = decodedMap.at(va);
+      if (!insn.hasDecodedOperands) continue;
+      for (const uint64_t idx : {insn.dstIdx, insn.src1Idx, insn.src2Idx}) {
+        if (idx < 64 && idx + 1 > effectiveRegCount) {
+          effectiveRegCount = static_cast<std::size_t>(idx + 1);
+        }
+      }
+    }
+  }
+
   il::RegisterFile rf;
   std::vector<il::RegId> vregs;
-  vregs.reserve(options.virtualRegCount);
-  for (std::size_t r = 0; r < options.virtualRegCount; ++r) {
+  vregs.reserve(effectiveRegCount);
+  for (std::size_t r = 0; r < effectiveRegCount; ++r) {
     vregs.push_back(rf.add(std::format("r{}", r), 64, il::RegClass::General));
   }
   const il::RegId vsp = rf.add("vsp", 64, il::RegClass::StackPointer);
 
   analysis::AbiSpec abi;
   abi.name = "vm-il-64";
-  for (std::size_t r = 0; r < std::min<std::size_t>(4, vregs.size()); ++r) {
-    abi.intArgRegs.push_back(vregs[r]);
+  std::optional<std::size_t> zeroReg;
+  std::set<std::size_t> liveInRegs;
+  std::set<std::size_t> writtenAnywhere;
+  if (useByteLayout) {
+    // Infer live-in virtual registers generically: any virtual register read
+    // before being written along the entry block (or read anywhere without
+    // ever being written in the function) is an incoming argument register.
+    std::set<std::size_t> readAnywhere;
+    std::set<std::size_t> writtenBeforeUse;
+    std::size_t zeroIdiomUses = 0;
+    bool leftEntryBlock = false;
+    auto markRead = [&](uint64_t idx) {
+      const std::size_t r = static_cast<std::size_t>(idx % effectiveRegCount);
+      readAnywhere.insert(r);
+      if (!leftEntryBlock && !writtenBeforeUse.contains(r)) {
+        liveInRegs.insert(r);
+      }
+    };
+    auto markWrite = [&](uint64_t idx) {
+      const std::size_t r = static_cast<std::size_t>(idx % effectiveRegCount);
+      writtenAnywhere.insert(r);
+      if (!leftEntryBlock) {
+        writtenBeforeUse.insert(r);
+      }
+    };
+    for (const uint64_t va : orderedVas) {
+      const DecodedInsn& insn = decodedMap.at(va);
+      if (va != orderedVas.front() && leaders.contains(va)) {
+        leftEntryBlock = true;
+      }
+      if (!insn.hasDecodedOperands || !insn.handler) continue;
+      const auto k = insn.handler->match.kind;
+      const auto& offs = insn.handler->match.bindings.offsets;
+      switch (k) {
+        case analysis::VmHandlerKind::RegLoadConst:
+          markWrite(insn.dstIdx);
+          break;
+        case analysis::VmHandlerKind::RegMove:
+        case analysis::VmHandlerKind::RegUnaryOp:
+        case analysis::VmHandlerKind::RegCast:
+          markRead(insn.src1Idx);
+          markWrite(insn.dstIdx);
+          break;
+        case analysis::VmHandlerKind::RegBinOp:
+        case analysis::VmHandlerKind::RegCmp:
+          markRead(insn.src1Idx);
+          markRead(insn.src2Idx);
+          markWrite(insn.dstIdx);
+          if (k == analysis::VmHandlerKind::RegBinOp &&
+              (insn.handler->match.aluOp == il::ExprOp::Or ||
+               insn.handler->match.aluOp == il::ExprOp::Add) &&
+              ((insn.src1Idx % effectiveRegCount) == 0 ||
+               (insn.src2Idx % effectiveRegCount) == 0)) {
+            ++zeroIdiomUses;
+          }
+          break;
+        case analysis::VmHandlerKind::RegBinOpImm:
+          markRead(insn.src1Idx);
+          markWrite(insn.dstIdx);
+          break;
+        case analysis::VmHandlerKind::RegLoadMem:
+          markRead(insn.src1Idx);
+          if (offs.contains("src2_idx_off")) {
+            markRead(insn.src2Idx);
+            if ((insn.src2Idx % effectiveRegCount) == 0) ++zeroIdiomUses;
+          }
+          markWrite(insn.dstIdx);
+          break;
+        case analysis::VmHandlerKind::RegStoreMem:
+          markRead(insn.dstIdx);
+          markRead(insn.src1Idx);
+          if (offs.contains("src2_idx_off")) {
+            markRead(insn.src2Idx);
+            if ((insn.src2Idx % effectiveRegCount) == 0) ++zeroIdiomUses;
+          }
+          break;
+        case analysis::VmHandlerKind::VmCondJump:
+          markRead(insn.src1Idx);
+          if (offs.contains("src2_idx_off")) markRead(insn.src2Idx);
+          break;
+        case analysis::VmHandlerKind::VmCall:
+          if (offs.contains("dst_idx_off")) markWrite(insn.dstIdx);
+          break;
+        default:
+          break;
+      }
+    }
+    for (const std::size_t r : readAnywhere) {
+      if (!writtenAnywhere.contains(r)) {
+        liveInRegs.insert(r);
+      }
+    }
+    // Auto-detect a hardwired zero register (r0 never meaningfully written, or
+    // repeatedly used in classic zero-register idioms such as `rD = rS | r0`
+    // and `*(base + r0)`, matching RISC-V / MIPS / SPARC zero-register ISAs).
+    if ((!writtenAnywhere.contains(0) && zeroIdiomUses > 0) ||
+        zeroIdiomUses >= 2) {
+      zeroReg = 0;
+      liveInRegs.erase(0);
+    }
+    for (const std::size_t r : liveInRegs) {
+      if (abi.intArgRegs.size() >= 8) break;
+      abi.intArgRegs.push_back(vregs[r]);
+    }
   }
-  abi.intRetRegs = {vregs[0]};
+  if (abi.intArgRegs.empty()) {
+    for (std::size_t r = 0; r < std::min<std::size_t>(4, vregs.size()); ++r) {
+      if (zeroReg.has_value() && r == *zeroReg) continue;
+      abi.intArgRegs.push_back(vregs[r]);
+    }
+  }
+  il::RegId retReg = vregs[0];
+  if (zeroReg.has_value()) {
+    retReg = rf.add("vret", 64, il::RegClass::General);
+    abi.intRetRegs = {retReg};
+    abi.callerSavedRegs = {retReg};
+    for (std::size_t r = 0; r < vregs.size(); ++r) {
+      abi.calleeSavedRegs.push_back(vregs[r]);
+    }
+  } else {
+    abi.intRetRegs = {vregs[0]};
+    abi.callerSavedRegs = {vregs[0]};
+    for (std::size_t r = 1; r < vregs.size(); ++r) {
+      abi.calleeSavedRegs.push_back(vregs[r]);
+    }
+  }
   abi.stackPointer = vsp;
 
   il::FunctionBuilder b(options.targetArch, rf, options.entryVa,
@@ -548,7 +742,7 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
     }
   }
   const uint64_t exitBlockVa =
-      orderedVas.back() + enc.wordBytes;
+      orderedVas.back() + decodedMap.at(orderedVas.back()).insnBytes;
   il::BlockId syntheticExit{};
 
   const uint64_t stackStride =
@@ -561,7 +755,23 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
       std::clamp(static_cast<unsigned>(stackStride * 8ULL), 32U, 64U);
 
   auto regFor = [&](uint64_t rawIdx) -> il::RegId {
-    return vregs[static_cast<std::size_t>(rawIdx % options.virtualRegCount)];
+    return vregs[static_cast<std::size_t>(rawIdx % effectiveRegCount)];
+  };
+  std::optional<std::size_t> lastWrittenReg;
+  auto emitReadReg = [&](uint64_t rawIdx) -> il::ExprId {
+    const std::size_t r = static_cast<std::size_t>(rawIdx % effectiveRegCount);
+    if (zeroReg.has_value() && r == *zeroReg) {
+      return b.i64(0);
+    }
+    return b.readReg(vregs[r]);
+  };
+  auto emitWriteReg = [&](uint64_t rawIdx, il::ExprId val) {
+    const std::size_t r = static_cast<std::size_t>(rawIdx % effectiveRegCount);
+    if (zeroReg.has_value() && r == *zeroReg) {
+      return;
+    }
+    b.writeReg(vregs[r], val);
+    lastWrittenReg = r;
   };
   auto extractField = [&](uint64_t word,
                           const std::optional<analysis::VmBitfieldUse>& bf,
@@ -614,31 +824,30 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
 
     switch (kind) {
       case analysis::VmHandlerKind::RegLoadConst:
-        b.writeReg(regFor(dstIdx), b.i64(immVal));
+        emitWriteReg(dstIdx, b.i64(immVal));
         break;
       case analysis::VmHandlerKind::RegMove:
-        b.writeReg(regFor(dstIdx), b.readReg(regFor(s1Idx)));
+        emitWriteReg(dstIdx, emitReadReg(s1Idx));
         break;
       case analysis::VmHandlerKind::RegBinOp:
-        b.writeReg(regFor(dstIdx),
-                   b.binary(aluOp, b.readReg(regFor(s1Idx)),
-                            b.readReg(regFor(s2Idx))));
+        emitWriteReg(dstIdx,
+                     b.binary(aluOp, emitReadReg(s1Idx), emitReadReg(s2Idx)));
         break;
       case analysis::VmHandlerKind::RegBinOpImm:
-        b.writeReg(regFor(dstIdx),
-                   b.binary(aluOp, b.readReg(regFor(s1Idx)), b.i64(immVal)));
+        emitWriteReg(dstIdx,
+                     b.binary(aluOp, emitReadReg(s1Idx), b.i64(immVal)));
         break;
       case analysis::VmHandlerKind::RegUnaryOp:
       case analysis::VmHandlerKind::RegCast: {
         const il::ExprOp uo =
             aluOp == il::ExprOp::Add ? il::ExprOp::Neg : aluOp;
         if (uo == il::ExprOp::SExt || uo == il::ExprOp::ZExt) {
-          const il::ExprId lo32 = b.trunc(32, b.readReg(regFor(s1Idx)));
-          b.writeReg(regFor(dstIdx),
-                     uo == il::ExprOp::SExt ? b.sext(64, lo32)
-                                            : b.zext(64, lo32));
+          const il::ExprId lo32 = b.trunc(32, emitReadReg(s1Idx));
+          emitWriteReg(dstIdx,
+                       uo == il::ExprOp::SExt ? b.sext(64, lo32)
+                                              : b.zext(64, lo32));
         } else {
-          b.writeReg(regFor(dstIdx), b.unary(uo, b.readReg(regFor(s1Idx))));
+          emitWriteReg(dstIdx, b.unary(uo, emitReadReg(s1Idx)));
         }
         break;
       }
@@ -647,39 +856,73 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
             il::info(aluOp).category == il::ExprCategory::IntCompare
                 ? aluOp
                 : il::ExprOp::CmpEq;
-        b.writeReg(regFor(dstIdx),
-                   b.zext(64, b.cmp(cmpOp, b.readReg(regFor(s1Idx)),
-                                    b.readReg(regFor(s2Idx)))));
+        emitWriteReg(dstIdx,
+                     b.zext(64, b.cmp(cmpOp, emitReadReg(s1Idx),
+                                      emitReadReg(s2Idx))));
         break;
       }
       case analysis::VmHandlerKind::RegLoadMem: {
         int64_t memOff = 0;
+        bool hasBcImmOff = false;
+        bool hasRegIdxOff = false;
         if (insn.handler) {
-          if (auto oit = insn.handler->match.bindings.offsets.find("mem_off");
-              oit != insn.handler->match.bindings.offsets.end()) {
+          const auto& offs = insn.handler->match.bindings.offsets;
+          if (auto oit = offs.find("mem_off"); oit != offs.end()) {
             memOff = oit->second;
           }
+          hasBcImmOff = offs.contains("imm_off");
+          hasRegIdxOff = offs.contains("src2_idx_off");
         }
-        const il::ExprId addr =
-            memOff == 0 ? b.readReg(regFor(s1Idx))
-                        : b.add(b.readReg(regFor(s1Idx)),
-                                b.i64(static_cast<uint64_t>(memOff)));
-        b.writeReg(regFor(dstIdx), b.load(64, addr));
+        il::ExprId addr = emitReadReg(s1Idx);
+        if (hasBcImmOff && immVal != 0) {
+          addr = b.add(addr, b.i64(immVal));
+        } else if (hasRegIdxOff) {
+          const std::size_t idxR =
+              static_cast<std::size_t>(s2Idx % effectiveRegCount);
+          if (!zeroReg.has_value() || idxR != *zeroReg) {
+            addr = b.add(addr, emitReadReg(s2Idx));
+          }
+        } else if (memOff != 0) {
+          addr = b.add(addr, b.i64(static_cast<uint64_t>(memOff)));
+        }
+        emitWriteReg(dstIdx, b.load(64, addr));
         break;
       }
       case analysis::VmHandlerKind::RegStoreMem: {
         int64_t memOff = 0;
+        bool hasBcImmOff = false;
+        bool hasRegIdxOff = false;
+        unsigned storeBits = 64;
         if (insn.handler) {
-          if (auto oit = insn.handler->match.bindings.offsets.find("mem_off");
-              oit != insn.handler->match.bindings.offsets.end()) {
+          const auto& offs = insn.handler->match.bindings.offsets;
+          if (auto oit = offs.find("mem_off"); oit != offs.end()) {
             memOff = oit->second;
           }
+          if (auto wit = offs.find("mem_width");
+              wit != offs.end() &&
+              (wit->second == 1 || wit->second == 2 || wit->second == 4 || wit->second == 8)) {
+            storeBits = static_cast<unsigned>(wit->second * 8);
+          }
+          hasBcImmOff = offs.contains("imm_off");
+          hasRegIdxOff = offs.contains("src2_idx_off");
         }
-        const il::ExprId addr =
-            memOff == 0 ? b.readReg(regFor(dstIdx))
-                        : b.add(b.readReg(regFor(dstIdx)),
-                                b.i64(static_cast<uint64_t>(memOff)));
-        b.store(64, addr, b.readReg(regFor(s1Idx)));
+        il::ExprId addr = emitReadReg(dstIdx);
+        if (hasBcImmOff && immVal != 0) {
+          addr = b.add(addr, b.i64(immVal));
+        } else if (hasRegIdxOff) {
+          const std::size_t idxR =
+              static_cast<std::size_t>(s2Idx % effectiveRegCount);
+          if (!zeroReg.has_value() || idxR != *zeroReg) {
+            addr = b.add(addr, emitReadReg(s2Idx));
+          }
+        } else if (memOff != 0) {
+          addr = b.add(addr, b.i64(static_cast<uint64_t>(memOff)));
+        }
+        il::ExprId val = emitReadReg(s1Idx);
+        if (storeBits < 64) {
+          val = b.trunc(storeBits, val);
+        }
+        b.store(storeBits, addr, val);
         break;
       }
       case analysis::VmHandlerKind::StackPushConst:
@@ -746,19 +989,44 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
         break;
       case analysis::VmHandlerKind::VmCall: {
         uint64_t callTarget = 0;
-        if (insn.handler) {
+        bool hasDstReg = false;
+        if (insn.targetVa.has_value()) {
+          callTarget = *insn.targetVa;
+        } else if (insn.handler) {
           if (auto cit = insn.handler->match.bindings.consts.find("target");
               cit != insn.handler->match.bindings.consts.end()) {
             callTarget = cit->second;
           }
         }
-        const std::array<il::ExprId, 2> args = {b.readReg(vregs[0]),
-                                                b.readReg(vregs[std::min<std::size_t>(1, vregs.size() - 1)])};
-        const il::ExprId callRes = b.call(b.i64(callTarget), args);
-        b.writeReg(vregs[0], callRes);
+        if (insn.handler) {
+          hasDstReg = insn.handler->match.bindings.offsets.contains("dst_idx_off");
+        }
+        // At Cfg maturity `OpCode::Call` takes only the callee target operand;
+        // ABI argument/return registers are recovered by the later ABI pass.
+        (void)b.call(b.i64(callTarget), {});
+        if (hasDstReg) {
+          emitWriteReg(dstIdx, b.readReg(retReg));
+        } else if (zeroReg.has_value() && idx + 1 < orderedVas.size() &&
+                   !blockForLeader.contains(orderedVas[idx + 1])) {
+          // If the immediately following instruction tests a non-zero,
+          // non-argument register, bind the call return value into it so
+          // post-call checks (`if (call() == 0)`) preserve data flow.
+          const DecodedInsn& nextInsn = decodedMap.at(orderedVas[idx + 1]);
+          if (nextInsn.hasDecodedOperands && nextInsn.handler &&
+              nextInsn.handler->match.kind == analysis::VmHandlerKind::VmCondJump) {
+            const std::size_t nr =
+                static_cast<std::size_t>(nextInsn.src1Idx % effectiveRegCount);
+            if (nr != *zeroReg && !liveInRegs.contains(nr)) {
+              emitWriteReg(nr, b.readReg(retReg));
+            }
+          }
+        }
         break;
       }
       case analysis::VmHandlerKind::VmRet:
+        if (zeroReg.has_value() && lastWrittenReg.has_value()) {
+          b.writeReg(retReg, emitReadReg(*lastWrittenReg));
+        }
         b.ret();
         break;
       case analysis::VmHandlerKind::VmJump: {
@@ -766,12 +1034,15 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
             blockForLeader.contains(*insn.targetVa)) {
           b.branch(blockForLeader.at(*insn.targetVa));
         } else {
+          if (zeroReg.has_value() && lastWrittenReg.has_value()) {
+            b.writeReg(retReg, emitReadReg(*lastWrittenReg));
+          }
           b.ret();
         }
         break;
       }
       case analysis::VmHandlerKind::VmCondJump: {
-        const uint64_t fallVa = insn.va + enc.wordBytes;
+        const uint64_t fallVa = insn.va + insn.insnBytes;
         il::BlockId falseBlk{};
         if (blockForLeader.contains(fallVa)) {
           falseBlk = blockForLeader.at(fallVa);
@@ -784,16 +1055,40 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
             blockForLeader.contains(*insn.targetVa)) {
           trueBlk = blockForLeader.at(*insn.targetVa);
         }
-        const il::ExprId cond =
-            b.cmp(il::ExprOp::CmpNe, b.readReg(regFor(s1Idx)), b.i64(0));
+        il::ExprOp cmpOp = il::ExprOp::CmpNe;
+        il::ExprId lhs = emitReadReg(s1Idx);
+        il::ExprId rhs = b.i64(0);
+        if (insn.handler) {
+          if (il::info(insn.handler->match.aluOp).category ==
+              il::ExprCategory::IntCompare) {
+            cmpOp = insn.handler->match.aluOp;
+          }
+          const auto& offs = insn.handler->match.bindings.offsets;
+          const auto& consts = insn.handler->match.bindings.consts;
+          if (insn.hasCmpImm) {
+            rhs = b.i64(insn.cmpImmVal);
+          } else if (offs.contains("src2_idx_off")) {
+            rhs = emitReadReg(s2Idx);
+          } else if (auto cit = consts.find("cmp_imm"); cit != consts.end()) {
+            rhs = b.i64(cit->second);
+          }
+          if (auto sit = offs.find("cmp_swap");
+              sit != offs.end() && sit->second != 0) {
+            std::swap(lhs, rhs);
+          }
+        }
+        const il::ExprId cond = b.cmp(cmpOp, lhs, rhs);
         b.condBranch(cond, trueBlk, falseBlk);
         break;
       }
       case analysis::VmHandlerKind::DispatcherOverhead:
+        break;
       case analysis::VmHandlerKind::Unknown:
       default:
-        // Unrecognized/overhead op: emit non-destructive placeholder register read.
-        (void)b.readReg(vregs[0]);
+        // Unrecognized op: emit non-destructive placeholder register read.
+        if (!zeroReg.has_value()) {
+          (void)b.readReg(vregs[0]);
+        }
         break;
     }
 

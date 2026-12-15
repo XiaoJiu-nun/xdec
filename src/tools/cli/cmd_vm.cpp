@@ -14,6 +14,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -380,6 +381,9 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
   uint64_t deepCap = 256;
   std::optional<uint64_t> devirtVa;
   std::string devirtFilePath;
+  std::string devirtBatchPath;
+  uint64_t bcFileOffset = 0;
+  uint64_t bcBaseVa = 0x10000ULL;
   std::optional<uint64_t> bootstrapVa;
   uint64_t bcCount = 256;
   std::optional<uint32_t> bcWidth;
@@ -518,6 +522,24 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
       std::string_view v;
       if (!takeValue(opt, v)) return 1;
       devirtFilePath = std::string(v);
+    } else if (opt == "--devirt-batch") {
+      std::string_view v;
+      if (!takeValue(opt, v)) return 1;
+      devirtBatchPath = std::string(v);
+    } else if (opt == "--bc-offset") {
+      std::string_view v;
+      if (!takeValue(opt, v)) return 1;
+      if (!parseNumber(v, bcFileOffset)) {
+        printError("'{}' is not a valid --bc-offset", v);
+        return 1;
+      }
+    } else if (opt == "--bc-base") {
+      std::string_view v;
+      if (!takeValue(opt, v)) return 1;
+      if (!parseNumber(v, bcBaseVa)) {
+        printError("'{}' is not a valid --bc-base", v);
+        return 1;
+      }
     } else if (opt == "--bootstrap") {
       std::string_view v;
       if (!takeValue(opt, v)) return 1;
@@ -1691,50 +1713,138 @@ int commandVmScan(std::string_view path, std::span<const std::string_view> optio
       }
       externalBcBytes.resize(static_cast<std::size_t>(sz));
       bcIn.read(reinterpret_cast<char*>(externalBcBytes.data()), sz);
-      constexpr uint64_t kExtBcBase = 0x10000ULL;
-      bcOpts.entryVa = kExtBcBase;
-      bcOpts.rawReader = [&externalBcBytes](uint64_t va,
-                                            std::span<std::byte> out) -> xdec::Result<void> {
-        if (va < kExtBcBase) {
+    }
+
+    auto makeFileReader = [&externalBcBytes](uint64_t entryVa, uint64_t fileOff) {
+      return [&externalBcBytes, entryVa, fileOff](
+                 uint64_t va, std::span<std::byte> out) -> xdec::Result<void> {
+        const int64_t rel = static_cast<int64_t>(va) - static_cast<int64_t>(entryVa);
+        const int64_t pos = static_cast<int64_t>(fileOff) + rel;
+        if (pos < 0 ||
+            static_cast<uint64_t>(pos) + out.size() > externalBcBytes.size()) {
           return xdec::err(xdec::DiagCode::UnmappedAddress,
-                           "external bytecode read below base 0x{:x}", va);
+                           "external bytecode read out of range at 0x{:x}", va);
         }
-        const uint64_t off = va - kExtBcBase;
-        if (off + out.size() > externalBcBytes.size()) {
-          return xdec::err(xdec::DiagCode::UnmappedAddress,
-                           "external bytecode read past end at 0x{:x}", va);
-        }
-        std::copy_n(externalBcBytes.data() + off, out.size(), out.data());
+        std::copy_n(externalBcBytes.data() + static_cast<std::size_t>(pos),
+                    out.size(), out.data());
         return xdec::ok();
       };
-    } else {
-      bcOpts.entryVa = *devirtVa;
-      bcOpts.memory = &layered;
-    }
-    if (bcWidth.has_value()) {
-      bcOpts.encoding = xdec::devirt::VmBytecodeLifter::inferEncoding(result, bcWidth);
-    }
-    auto liftedBc = xdec::devirt::VmBytecodeLifter::lift(result, bcOpts);
-    if (!liftedBc) {
-      return reportError(liftedBc.error());
-    }
-    xdec::decompile::DecompileFromILOptions ilOpts;
-    ilOpts.abi = liftedBc->abi;
-    ilOpts.layeredMemory = &layered;
-    ilOpts.sealUnresolvedBranches = true;
-    auto decRes = xdec::decompile::decompileFromIL(
-        std::move(liftedBc->function), registry, ilOpts);
-    if (!decRes) {
-      return reportError(decRes.error());
-    }
-    devirtCode = std::move(decRes->cSource);
-    if (!devirtOutPath.empty()) {
-      std::ofstream outFile(devirtOutPath);
-      if (!outFile) {
-        printError("failed to open '{}' for writing", devirtOutPath);
+    };
+
+    if (!devirtBatchPath.empty()) {
+      std::ifstream batchIn(devirtBatchPath);
+      if (!batchIn) {
+        printError("failed to open --devirt-batch '{}'", devirtBatchPath);
         return 1;
       }
-      outFile << *devirtCode;
+      const std::optional<xdec::devirt::VmInsnEncoding> forcedEnc =
+          bcWidth.has_value()
+              ? std::optional<xdec::devirt::VmInsnEncoding>(
+                    xdec::devirt::VmBytecodeLifter::inferEncoding(result, bcWidth))
+              : std::nullopt;
+      std::string combined;
+      std::size_t okCount = 0;
+      std::size_t failCount = 0;
+      std::size_t totalInsns = 0;
+      std::string line;
+      while (std::getline(batchIn, line)) {
+        const std::size_t first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos || line[first] == '#') continue;
+        std::istringstream iss(line.substr(first));
+        std::string fnName, vaStr, offStr, maxStr;
+        if (!(iss >> fnName >> vaStr >> offStr)) continue;
+        uint64_t entryVa = 0;
+        uint64_t fileOff = 0;
+        uint64_t maxInsns = bcCount;
+        if (!parseNumber(vaStr, entryVa) || !parseNumber(offStr, fileOff)) {
+          continue;
+        }
+        if ((iss >> maxStr) && !maxStr.empty()) {
+          (void)parseNumber(maxStr, maxInsns);
+        }
+        xdec::devirt::VmBytecodeLiftOptions itemOpts;
+        itemOpts.functionName = fnName;
+        itemOpts.entryVa = entryVa;
+        itemOpts.maxInstructions = static_cast<std::size_t>(maxInsns);
+        if (forcedEnc.has_value()) itemOpts.encoding = *forcedEnc;
+        if (!devirtFilePath.empty()) {
+          itemOpts.rawReader = makeFileReader(entryVa, fileOff);
+        } else {
+          itemOpts.memory = &layered;
+        }
+        auto liftedItem = xdec::devirt::VmBytecodeLifter::lift(result, itemOpts);
+        if (!liftedItem) {
+          ++failCount;
+          combined += std::format("// [FAILED lift] {} @ 0x{:x}: {}\n\n",
+                                  fnName, entryVa, liftedItem.error().message());
+          continue;
+        }
+        xdec::decompile::DecompileFromILOptions itemIlOpts;
+        itemIlOpts.abi = liftedItem->abi;
+        itemIlOpts.layeredMemory = &layered;
+        itemIlOpts.sealUnresolvedBranches = true;
+        auto decItem = xdec::decompile::decompileFromIL(
+            std::move(liftedItem->function), registry, itemIlOpts);
+        if (!decItem) {
+          ++failCount;
+          combined += std::format("// [FAILED decompile] {} @ 0x{:x}: {}\n\n",
+                                  fnName, entryVa, decItem.error().message());
+          continue;
+        }
+        ++okCount;
+        totalInsns += liftedItem->instructionsLifted;
+        combined += std::format("// ============================================================\n"
+                                "// Function: {} @ 0x{:x} (lifted {} VM insns)\n"
+                                "// ============================================================\n",
+                                fnName, entryVa, liftedItem->instructionsLifted);
+        combined += decItem->cSource;
+        combined += "\n";
+      }
+      std::fprintf(stderr,
+                   "[devirt-batch] ok=%zu failed=%zu total_vm_insns=%zu\n",
+                   okCount, failCount, totalInsns);
+      devirtCode = std::move(combined);
+      if (!devirtOutPath.empty()) {
+        std::ofstream outFile(devirtOutPath);
+        if (!outFile) {
+          printError("failed to open '{}' for writing", devirtOutPath);
+          return 1;
+        }
+        outFile << *devirtCode;
+      }
+    } else {
+      if (!devirtFilePath.empty()) {
+        bcOpts.entryVa = bcBaseVa;
+        bcOpts.rawReader = makeFileReader(bcBaseVa, bcFileOffset);
+      } else {
+        bcOpts.entryVa = *devirtVa;
+        bcOpts.memory = &layered;
+      }
+      if (bcWidth.has_value()) {
+        bcOpts.encoding = xdec::devirt::VmBytecodeLifter::inferEncoding(result, bcWidth);
+      }
+      auto liftedBc = xdec::devirt::VmBytecodeLifter::lift(result, bcOpts);
+      if (!liftedBc) {
+        return reportError(liftedBc.error());
+      }
+      xdec::decompile::DecompileFromILOptions ilOpts;
+      ilOpts.abi = liftedBc->abi;
+      ilOpts.layeredMemory = &layered;
+      ilOpts.sealUnresolvedBranches = true;
+      auto decRes = xdec::decompile::decompileFromIL(
+          std::move(liftedBc->function), registry, ilOpts);
+      if (!decRes) {
+        return reportError(decRes.error());
+      }
+      devirtCode = std::move(decRes->cSource);
+      if (!devirtOutPath.empty()) {
+        std::ofstream outFile(devirtOutPath);
+        if (!outFile) {
+          printError("failed to open '{}' for writing", devirtOutPath);
+          return 1;
+        }
+        outFile << *devirtCode;
+      }
     }
   }
 
