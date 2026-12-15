@@ -581,10 +581,42 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
   // 2. Build RegisterFile & AbiSpec for the lifted VM function.
   // Auto-expand virtual register count when direct-threaded bytecode indexes
   // higher virtual registers (e.g. 32-register VM files) to avoid aliasing.
+  bool hasRegWindow = false;
+  std::size_t winOutBase = 0;
+  std::size_t winInBase = 0;
+  std::size_t winArgCount = 0;
+  bool usesPureAddrHelper = false;
+  if (useByteLayout) {
+    for (const auto& entry : vm.entries) {
+      const auto& offs = entry.match.bindings.offsets;
+      const auto oit = offs.find("win_out_base");
+      const auto iit = offs.find("win_in_base");
+      const auto cit = offs.find("win_arg_count");
+      if (oit != offs.end() && iit != offs.end() && cit != offs.end() &&
+          oit->second >= 0 && iit->second >= 0 && cit->second > 0 &&
+          oit->second < 64 && iit->second < 64) {
+        hasRegWindow = true;
+        winOutBase = static_cast<std::size_t>(oit->second);
+        winInBase = static_cast<std::size_t>(iit->second);
+        winArgCount = static_cast<std::size_t>(std::min<int64_t>(cit->second, 8));
+        break;
+      }
+    }
+  }
+
   std::size_t effectiveRegCount = options.virtualRegCount;
   if (useByteLayout) {
+    if (hasRegWindow) {
+      effectiveRegCount = std::max(
+          effectiveRegCount,
+          std::max(winOutBase, winInBase) + winArgCount);
+    }
     for (const uint64_t va : orderedVas) {
       const DecodedInsn& insn = decodedMap.at(va);
+      if (insn.handler &&
+          insn.handler->match.bindings.offsets.contains("call_pure_addr")) {
+        usesPureAddrHelper = true;
+      }
       if (!insn.hasDecodedOperands) continue;
       for (const uint64_t idx : {insn.dstIdx, insn.src1Idx, insn.src2Idx}) {
         if (idx < 64 && idx + 1 > effectiveRegCount) {
@@ -601,17 +633,23 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
     vregs.push_back(rf.add(std::format("r{}", r), 64, il::RegClass::General));
   }
   const il::RegId vsp = rf.add("vsp", 64, il::RegClass::StackPointer);
+  il::RegId vmDataBase{};
+  if (usesPureAddrHelper) {
+    vmDataBase = rf.add("vm_rodata", 64, il::RegClass::General);
+  }
 
   analysis::AbiSpec abi;
   abi.name = "vm-il-64";
   std::optional<std::size_t> zeroReg;
   std::set<std::size_t> liveInRegs;
   std::set<std::size_t> writtenAnywhere;
+  std::set<std::size_t> readAnywhere;
+  std::size_t windowUsedSlots = 0;
+  bool hasUserCall = false;
   if (useByteLayout) {
     // Infer live-in virtual registers generically: any virtual register read
     // before being written along the entry block (or read anywhere without
     // ever being written in the function) is an incoming argument register.
-    std::set<std::size_t> readAnywhere;
     std::set<std::size_t> writtenBeforeUse;
     std::size_t zeroIdiomUses = 0;
     bool leftEntryBlock = false;
@@ -685,7 +723,12 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
           if (offs.contains("src2_idx_off")) markRead(insn.src2Idx);
           break;
         case analysis::VmHandlerKind::VmCall:
-          if (offs.contains("dst_idx_off")) markWrite(insn.dstIdx);
+          if (offs.contains("call_pure_addr") && offs.contains("dst_idx_off")) {
+            markWrite(insn.dstIdx);
+          } else {
+            hasUserCall = true;
+            if (offs.contains("dst_idx_off")) markWrite(insn.dstIdx);
+          }
           break;
         default:
           break;
@@ -704,9 +747,22 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
       zeroReg = 0;
       liveInRegs.erase(0);
     }
-    for (const std::size_t r : liveInRegs) {
-      if (abi.intArgRegs.size() >= 8) break;
-      abi.intArgRegs.push_back(vregs[r]);
+    if (hasRegWindow) {
+      for (std::size_t k = 0; k < winArgCount; ++k) {
+        if (readAnywhere.contains(winInBase + k) ||
+            (hasUserCall && writtenAnywhere.contains(winOutBase + k))) {
+          windowUsedSlots = k + 1;
+        }
+      }
+      if (windowUsedSlots == 0) windowUsedSlots = 1;
+      for (std::size_t k = 0; k < windowUsedSlots; ++k) {
+        abi.intArgRegs.push_back(vregs[winOutBase + k]);
+      }
+    } else {
+      for (const std::size_t r : liveInRegs) {
+        if (abi.intArgRegs.size() >= 8) break;
+        abi.intArgRegs.push_back(vregs[r]);
+      }
     }
   }
   if (abi.intArgRegs.empty()) {
@@ -716,7 +772,16 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
     }
   }
   il::RegId retReg = vregs[0];
-  if (zeroReg.has_value()) {
+  if (hasRegWindow) {
+    retReg = vregs[winOutBase];
+    abi.intRetRegs = {retReg};
+    abi.callerSavedRegs = {retReg};
+    for (std::size_t r = 0; r < vregs.size(); ++r) {
+      if (r != winOutBase) {
+        abi.calleeSavedRegs.push_back(vregs[r]);
+      }
+    }
+  } else if (zeroReg.has_value()) {
     retReg = rf.add("vret", 64, il::RegClass::General);
     abi.intRetRegs = {retReg};
     abi.callerSavedRegs = {retReg};
@@ -729,6 +794,9 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
     for (std::size_t r = 1; r < vregs.size(); ++r) {
       abi.calleeSavedRegs.push_back(vregs[r]);
     }
+  }
+  if (vmDataBase.valid()) {
+    abi.calleeSavedRegs.push_back(vmDataBase);
   }
   abi.stackPointer = vsp;
 
@@ -793,6 +861,7 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
                : raw;
   };
 
+  bool emittedEntryWindow = false;
   for (std::size_t idx = 0; idx < orderedVas.size(); ++idx) {
     const DecodedInsn& insn = decodedMap.at(orderedVas[idx]);
     if (const auto bit = blockForLeader.find(insn.va);
@@ -800,6 +869,19 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
       b.setInsertPoint(bit->second);
     }
     b.setCurrentVa(insn.va);
+
+    // On register-window VMs, copy incoming ABI `out` slots (e.g. r8..r13)
+    // into the callee's `in` window (e.g. r24..r29) at function entry so
+    // callee body reads `in` regs while outgoing `VmCall`s pass freshly
+    // prepared `out` regs through the same unified `AbiSpec`.
+    if (!emittedEntryWindow && hasRegWindow && idx == 0) {
+      emittedEntryWindow = true;
+      for (std::size_t k = 0; k < windowUsedSlots; ++k) {
+        if (readAnywhere.contains(winInBase + k)) {
+          b.writeReg(vregs[winInBase + k], b.readReg(vregs[winOutBase + k]));
+        }
+      }
+    }
 
     const uint64_t dstIdx = insn.hasDecodedOperands
                                 ? insn.dstIdx
@@ -988,8 +1070,18 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
         b.writeReg(vsp, b.add(b.readReg(vsp), b.i64(immVal)));
         break;
       case analysis::VmHandlerKind::VmCall: {
-        uint64_t callTarget = 0;
+        bool isPureAddr = false;
         bool hasDstReg = false;
+        if (insn.handler) {
+          const auto& offs = insn.handler->match.bindings.offsets;
+          isPureAddr = offs.contains("call_pure_addr");
+          hasDstReg = offs.contains("dst_idx_off");
+        }
+        if (isPureAddr && hasDstReg && vmDataBase.valid()) {
+          emitWriteReg(dstIdx, b.add(b.readReg(vmDataBase), b.i64(immVal)));
+          break;
+        }
+        uint64_t callTarget = 0;
         if (insn.targetVa.has_value()) {
           callTarget = *insn.targetVa;
         } else if (insn.handler) {
@@ -998,19 +1090,17 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
             callTarget = cit->second;
           }
         }
-        if (insn.handler) {
-          hasDstReg = insn.handler->match.bindings.offsets.contains("dst_idx_off");
-        }
         // At Cfg maturity `OpCode::Call` takes only the callee target operand;
         // ABI argument/return registers are recovered by the later ABI pass.
         (void)b.call(b.i64(callTarget), {});
         if (hasDstReg) {
           emitWriteReg(dstIdx, b.readReg(retReg));
-        } else if (zeroReg.has_value() && idx + 1 < orderedVas.size() &&
+        } else if (!hasRegWindow && zeroReg.has_value() &&
+                   idx + 1 < orderedVas.size() &&
                    !blockForLeader.contains(orderedVas[idx + 1])) {
-          // If the immediately following instruction tests a non-zero,
-          // non-argument register, bind the call return value into it so
-          // post-call checks (`if (call() == 0)`) preserve data flow.
+          // Without an explicit register-window ABI, if the immediately
+          // following instruction tests a non-zero, non-argument register,
+          // bind the call return value into it.
           const DecodedInsn& nextInsn = decodedMap.at(orderedVas[idx + 1]);
           if (nextInsn.hasDecodedOperands && nextInsn.handler &&
               nextInsn.handler->match.kind == analysis::VmHandlerKind::VmCondJump) {
@@ -1024,7 +1114,13 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
         break;
       }
       case analysis::VmHandlerKind::VmRet:
-        if (zeroReg.has_value() && lastWrittenReg.has_value()) {
+        if (hasRegWindow) {
+          if (writtenAnywhere.contains(winInBase)) {
+            b.writeReg(retReg, emitReadReg(winInBase));
+          } else if (lastWrittenReg.has_value()) {
+            b.writeReg(retReg, emitReadReg(*lastWrittenReg));
+          }
+        } else if (zeroReg.has_value() && lastWrittenReg.has_value()) {
           b.writeReg(retReg, emitReadReg(*lastWrittenReg));
         }
         b.ret();
@@ -1034,7 +1130,13 @@ Result<VmBytecodeLiftResult> VmBytecodeLifter::lift(
             blockForLeader.contains(*insn.targetVa)) {
           b.branch(blockForLeader.at(*insn.targetVa));
         } else {
-          if (zeroReg.has_value() && lastWrittenReg.has_value()) {
+          if (hasRegWindow) {
+            if (writtenAnywhere.contains(winInBase)) {
+              b.writeReg(retReg, emitReadReg(winInBase));
+            } else if (lastWrittenReg.has_value()) {
+              b.writeReg(retReg, emitReadReg(*lastWrittenReg));
+            }
+          } else if (zeroReg.has_value() && lastWrittenReg.has_value()) {
             b.writeReg(retReg, emitReadReg(*lastWrittenReg));
           }
           b.ret();

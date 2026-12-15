@@ -2849,6 +2849,7 @@ VmHandlerMatch analyzeVmHandlerFunction(const il::Function& fn,
       if (hm.kind == VmHandlerKind::VmCall) {
         // Check if this helper call writes its result into an indexed VM register
         // (e.g. `R[dst] = helper(ctx, *(vPC + imm_off))`).
+        bool foundDst = false;
         for (const il::BlockId bid : fn.blockHandles()) {
           for (const il::OpId oid : fn.block(bid).ops) {
             const il::Op& op = fn.op(oid);
@@ -2859,9 +2860,42 @@ VmHandlerMatch analyzeVmHandlerFunction(const il::Function& fn,
             if (dst.valid && dst.isIndexed && dst.slot.scale >= 4) {
               if (auto bc = inspectBcLoad(dst.slot.index)) {
                 hm.bindings.offsets["dst_idx_off"] = std::get<0>(*bc);
+                foundDst = true;
                 break;
               }
             }
+          }
+          if (foundDst) break;
+        }
+        // If this linear-step helper writes R[dst] and passes a bytecode-stream
+        // immediate (>= 32 bits) to the helper, record it as a pure data/symbol
+        // address helper so lifting preserves the exact immediate without
+        // clobbering caller-prepared call-window registers.
+        if (foundDst && hm.bindings.offsets.contains("insn_bytes")) {
+          for (const il::BlockId bid : fn.blockHandles()) {
+            bool foundImm = false;
+            for (const il::OpId oid : fn.block(bid).ops) {
+              const il::Op& op = fn.op(oid);
+              if (op.code != il::OpCode::Load) continue;
+              const auto lops = fn.operands(op);
+              if (lops.empty() || !lops[0].valid()) continue;
+              const ResolvedSlotInfo lsi = inspectAddress(fn, lops[0], emptyFwd);
+              const uint32_t loadBits = op.type.bits();
+              if (lsi.valid && !lsi.isIndexed && lsi.fixedSlot.has_value() &&
+                  !lsi.fixedSlot->base.isHostSp &&
+                  lsi.fixedSlot->base.kind == CanonicalBaseKind::EntryReg &&
+                  lsi.fixedSlot->offset >= 2 && lsi.fixedSlot->offset <= 32 &&
+                  loadBits >= 32) {
+                hm.bindings.offsets["imm_off"] = lsi.fixedSlot->offset;
+                hm.bindings.offsets["imm_bytes"] =
+                    static_cast<int64_t>(loadBits / 8U);
+                hm.bindings.offsets["imm_signed"] = 1;
+                hm.bindings.offsets["call_pure_addr"] = 1;
+                foundImm = true;
+                break;
+              }
+            }
+            if (foundImm) break;
           }
         }
       }
@@ -3027,6 +3061,9 @@ VmHandlerMatch analyzeVmHandlerFunction(const il::Function& fn,
     std::size_t frameSaveStores = 0;
     bool writesIndexedReg = false;
     bool hasTailIndirectDispatch = false;
+    // Detect register-window argument moves within the same regFile base:
+    // `regFile[inOff] = regFile[outOff]` (e.g. SPARC-style out r8..r13 -> in r24..r29).
+    std::map<int64_t, std::set<int64_t>> windowMovesByDelta;
     for (const il::BlockId bid : fn.blockHandles()) {
       const il::Block& blk = fn.block(bid);
       if (!blk.empty()) {
@@ -3047,12 +3084,51 @@ VmHandlerMatch analyzeVmHandlerFunction(const il::Function& fn,
         const DerefLoad valLd = inspectLoadedExpr(fn, ops[1], emptyFwd);
         if (valLd.isLoad) {
           ++frameSaveStores;
+          if (dst.valid && !dst.isIndexed && dst.fixedSlot.has_value() &&
+              !dst.fixedSlot->base.isHostSp &&
+              !valLd.slotInfo.isIndexed && valLd.slotInfo.fixedSlot.has_value() &&
+              dst.fixedSlot->base == valLd.slotInfo.fixedSlot->base) {
+            const int64_t srcOff = valLd.slotInfo.fixedSlot->offset;
+            const int64_t dstOff = dst.fixedSlot->offset;
+            if (srcOff > 0 && dstOff > srcOff &&
+                (srcOff % 8) == 0 && (dstOff % 8) == 0) {
+              windowMovesByDelta[(dstOff - srcOff) / 8].insert(srcOff / 8);
+            }
+          }
         }
       }
     }
     if (hasTailIndirectDispatch && !writesIndexedReg && frameSaveStores >= 8) {
       hm.kind = VmHandlerKind::DispatcherOverhead;
       hm.note = "direct-prologue";
+      int64_t bestDelta = 0;
+      int64_t bestStart = 0;
+      std::size_t bestRun = 0;
+      for (const auto& [delta, srcs] : windowMovesByDelta) {
+        int64_t curStart = -1;
+        int64_t prev = -100;
+        std::size_t curRun = 0;
+        for (const int64_t s : srcs) {
+          if (s == prev + 1) {
+            ++curRun;
+          } else {
+            curStart = s;
+            curRun = 1;
+          }
+          prev = s;
+          if (curRun > bestRun) {
+            bestRun = curRun;
+            bestStart = curStart;
+            bestDelta = delta;
+          }
+        }
+      }
+      if (bestRun >= 4 && bestDelta > 0) {
+        hm.bindings.offsets["win_out_base"] = bestStart;
+        hm.bindings.offsets["win_in_base"] = bestStart + bestDelta;
+        hm.bindings.offsets["win_arg_count"] =
+            static_cast<int64_t>(std::min<std::size_t>(bestRun, 6));
+      }
     }
   };
   VmHandlerMatch m =

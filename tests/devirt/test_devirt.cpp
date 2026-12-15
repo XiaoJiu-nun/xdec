@@ -990,3 +990,117 @@ TEST_CASE("VmBytecodeLifter caps live-in ABI args at 8 and lifts signed relative
   REQUIRE(decompiled.hasValue());
   CHECK(decompiled->cSource.find("sub_500000") != std::string::npos);
 }
+
+TEST_CASE("VmBytecodeLifter recovers register-window call arguments and pure data-addr immediates",
+          "[devirt][vm-lifter]") {
+  xdec::analysis::VmAnalysisResult vm;
+  {
+    // Prologue carrying register-window mapping out[8..13] -> in[24..29].
+    xdec::analysis::VmAnalyzedEntry ePro;
+    ePro.opcode = 1;
+    ePro.match.kind = xdec::analysis::VmHandlerKind::DispatcherOverhead;
+    ePro.match.note = "direct-prologue";
+    ePro.match.bindings.offsets["insn_bytes"] = 16;
+    ePro.match.bindings.offsets["win_out_base"] = 8;
+    ePro.match.bindings.offsets["win_in_base"] = 24;
+    ePro.match.bindings.offsets["win_arg_count"] = 6;
+    vm.entries.push_back(std::move(ePro));
+
+    // Pure data-address helper: R[dst@7] = vm_rodata + imm@8 (32B).
+    xdec::analysis::VmAnalyzedEntry eAddr;
+    eAddr.opcode = 2;
+    eAddr.match.kind = xdec::analysis::VmHandlerKind::VmCall;
+    eAddr.match.bindings.consts["target"] = 0x163bbc;
+    eAddr.match.bindings.offsets["dst_idx_off"] = 7;
+    eAddr.match.bindings.offsets["imm_off"] = 8;
+    eAddr.match.bindings.offsets["imm_bytes"] = 8;
+    eAddr.match.bindings.offsets["imm_signed"] = 1;
+    eAddr.match.bindings.offsets["call_pure_addr"] = 1;
+    eAddr.match.bindings.offsets["insn_bytes"] = 32;
+    vm.entries.push_back(std::move(eAddr));
+
+    // Load memory: R[dst@3] = *(R[src1@7] + imm@8).
+    xdec::analysis::VmAnalyzedEntry eLoad;
+    eLoad.opcode = 3;
+    eLoad.match.kind = xdec::analysis::VmHandlerKind::RegLoadMem;
+    eLoad.match.bindings.offsets["dst_idx_off"] = 3;
+    eLoad.match.bindings.offsets["src1_idx_off"] = 7;
+    eLoad.match.bindings.offsets["imm_off"] = 8;
+    eLoad.match.bindings.offsets["insn_bytes"] = 16;
+    vm.entries.push_back(std::move(eLoad));
+
+    // Relative call: sub_(curVa + imm@8 << 4)(r8, r9, ...).
+    xdec::analysis::VmAnalyzedEntry eCall;
+    eCall.opcode = 4;
+    eCall.match.kind = xdec::analysis::VmHandlerKind::VmCall;
+    eCall.match.bindings.offsets["call_rel"] = 1;
+    eCall.match.bindings.offsets["imm_off"] = 8;
+    eCall.match.bindings.offsets["imm_bytes"] = 8;
+    eCall.match.bindings.offsets["imm_signed"] = 1;
+    eCall.match.bindings.offsets["jmp_shift"] = 4;
+    eCall.match.bindings.offsets["insn_bytes"] = 16;
+    vm.entries.push_back(std::move(eCall));
+
+    // Move: R[dst@2] = R[src1@3].
+    xdec::analysis::VmAnalyzedEntry eMov;
+    eMov.opcode = 5;
+    eMov.match.kind = xdec::analysis::VmHandlerKind::RegMove;
+    eMov.match.bindings.offsets["dst_idx_off"] = 2;
+    eMov.match.bindings.offsets["src1_idx_off"] = 3;
+    eMov.match.bindings.offsets["insn_bytes"] = 16;
+    vm.entries.push_back(std::move(eMov));
+
+    // Epilogue return.
+    xdec::analysis::VmAnalyzedEntry eRet;
+    eRet.opcode = 6;
+    eRet.match.kind = xdec::analysis::VmHandlerKind::VmRet;
+    eRet.match.bindings.offsets["insn_bytes"] = 16;
+    vm.entries.push_back(std::move(eRet));
+  }
+
+  // +0x00 (16B): prologue
+  // +0x10 (16B): r8 = *(r24 + 0x10)
+  // +0x20 (32B): r9 = vm_rodata + 0x43844  (must NOT clobber r8!)
+  // +0x40 (16B): call +0x40 + (0x10 << 4) = 0x30140  -> sub_30140(r8, r9)
+  // +0x50 (16B): r24 = r8
+  // +0x60 (16B): ret (returns r24 via r8)
+  std::vector<uint8_t> bc(0x70, 0);
+  bc[0x00] = 1;
+  bc[0x10] = 3; bc[0x10 + 3] = 8; bc[0x10 + 7] = 24; bc[0x10 + 8] = 0x10;
+  bc[0x20] = 2; bc[0x20 + 7] = 9;
+  const uint64_t roOff = 0x43844ULL;
+  std::memcpy(bc.data() + 0x28, &roOff, sizeof(roOff));
+  bc[0x40] = 4;
+  const int64_t callDelta = 0x10;
+  std::memcpy(bc.data() + 0x48, &callDelta, sizeof(callDelta));
+  bc[0x50] = 5; bc[0x50 + 2] = 24; bc[0x50 + 3] = 8;
+  bc[0x60] = 6;
+
+  xdec::devirt::VmBytecodeLiftOptions opts;
+  opts.entryVa = 0x30000;
+  opts.virtualRegCount = 8;
+  opts.rawReader = [&](uint64_t va, std::span<std::byte> out) -> xdec::Result<void> {
+    if (va < 0x30000 || va + out.size() > 0x30000 + bc.size()) {
+      return xdec::err(xdec::DiagCode::UnmappedAddress, "oob");
+    }
+    std::memcpy(out.data(), bc.data() + (va - 0x30000), out.size());
+    return {};
+  };
+
+  auto lifted = xdec::devirt::VmBytecodeLifter::lift(vm, opts);
+  REQUIRE(lifted.hasValue());
+  CHECK(lifted->instructionsLifted == 6);
+  CHECK(lifted->abi.intArgRegs.size() == 2);
+
+  xdec::pass::Registry reg;
+  xdec::passes::registerBuiltinPasses(reg);
+  DecompileFromILOptions decOpts;
+  decOpts.abi = lifted->abi;
+  auto decompiled = decompileFromIL(std::move(lifted->function), reg, decOpts);
+  REQUIRE(decompiled.hasValue());
+  CHECK(decompiled->cSource.find("sub_30140") != std::string::npos);
+  CHECK(decompiled->cSource.find("0x43844") != std::string::npos);
+  CHECK(decompiled->cSource.find("0x10") != std::string::npos);
+  CHECK(decompiled->cSource.find("sub_163bbc") == std::string::npos);
+  CHECK(decompiled->cSource.find("/*undef*/") == std::string::npos);
+}
